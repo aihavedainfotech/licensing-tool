@@ -57,7 +57,11 @@ export default function ConfigUploadPage() {
         throw new Error('Config not found');
       })
       .then(data => {
-        setExistingConfig(data);
+        if (Array.isArray(data) && data.length > 0) {
+          setExistingConfig(data);
+        } else if (data && Array.isArray(data.services) && data.services.length > 0) {
+          setExistingConfig(data.services);
+        }
       })
       .catch(() => {
         // Not found, ignore
@@ -67,7 +71,7 @@ export default function ConfigUploadPage() {
     fetch('http://localhost:3001/api/settings/oracle-credentials')
       .then(res => res.ok ? res.json() : null)
       .then(data => {
-        if (data) {
+        if (data && data.host) {
           setOracleHost(data.host || '');
           setOracleUsername(data.username || '');
           setOraclePassword(data.password || '');

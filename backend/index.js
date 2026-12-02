@@ -964,6 +964,9 @@ app.get('/api/settings/privileges/extract/status/:jobId', (req, res) => {
 app.get('/api/settings/balance', async (req, res) => {
   try {
     const apiKey = process.env.DEEPSEEK_API_KEY;
+    if (!apiKey) {
+      return res.json({ is_available: false });
+    }
     const response = await fetch('https://api.deepseek.com/user/balance', {
       headers: {
         'Authorization': `Bearer ${apiKey}`,
@@ -971,13 +974,14 @@ app.get('/api/settings/balance', async (req, res) => {
       }
     });
     if (!response.ok) {
-      return res.status(500).json({ error: 'Failed to fetch balance' });
+      console.warn(`⚠️ DeepSeek balance check returned HTTP ${response.status}`);
+      return res.json({ is_available: false });
     }
     const data = await response.json();
     return res.json(data);
   } catch (err) {
-    console.error('Error fetching balance:', err);
-    return res.status(500).json({ error: 'Internal server error' });
+    console.warn('⚠️ Could not reach DeepSeek balance API:', err.message);
+    return res.json({ is_available: false });
   }
 });
 
@@ -1007,12 +1011,19 @@ app.post('/api/settings/privileges', async (req, res) => {
 
 app.get('/api/settings/privileges', async (req, res) => {
   try {
+    if (cachedPrivilegesConfig && Array.isArray(cachedPrivilegesConfig)) {
+      return res.json(cachedPrivilegesConfig);
+    }
     const buf = await s3ToBuffer(CONFIG_S3_KEY);
     const configData = JSON.parse(buf.toString('utf-8'));
+    cachedPrivilegesConfig = configData.services || configData;
     return res.json(configData);
   } catch (err) {
-    console.error('Error fetching configuration (might not exist yet):', err.message);
-    return res.status(404).json({ error: 'Configuration not found' });
+    if (err.name === 'NoSuchKey' || err.$metadata?.httpStatusCode === 404) {
+      return res.json(null);
+    }
+    console.error('Error fetching privileges configuration:', err.message);
+    return res.status(500).json({ error: 'Failed to load configuration from S3' });
   }
 });
 
@@ -1180,11 +1191,18 @@ app.post('/api/settings/costsheet/save', express.json(), async (req, res) => {
 
 app.get('/api/settings/costsheet', async (req, res) => {
   try {
+    if (cachedCostSheetData && Array.isArray(cachedCostSheetData)) {
+      return res.json({ exists: true });
+    }
     const cmd = new GetObjectCommand({ Bucket: BUCKET, Key: 'config/global_cost_sheet_data.json' });
     await s3.send(cmd);
     return res.json({ exists: true });
   } catch (e) {
-    return res.status(404).json({ exists: false });
+    if (e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) {
+      return res.json({ exists: false });
+    }
+    console.error('Error checking cost sheet in S3:', e.message);
+    return res.json({ exists: false });
   }
 });
 
@@ -1757,7 +1775,11 @@ app.get('/api/settings/oracle-credentials', async (req, res) => {
     const data = JSON.parse(buf.toString('utf-8'));
     return res.json(data);
   } catch (e) {
-    return res.status(404).json({ error: 'No Oracle credentials saved' });
+    if (e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) {
+      return res.json({ configured: false });
+    }
+    console.error('Error fetching Oracle credentials:', e.message);
+    return res.json({ configured: false });
   }
 });
 
