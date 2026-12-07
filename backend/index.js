@@ -470,6 +470,14 @@ function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Ma
     const role = (row.ROLE_NAME || '').trim()
     if (!svc || !user || !priv) continue
 
+    // Filter out cross-service BI Publisher cross-join anomalies:
+    // Order Management REST privileges (FOM_*, DOO_*) do not belong to Maintenance, HCM, or OTL roles
+    if (priv.startsWith('FOM_') || priv.startsWith('DOO_')) {
+      if (role === 'Maintenance Technician' || role === 'Time and Labor Manager REST' || role === 'GSE_HCM_RESTAPI_ACCESS_ROLE') {
+        continue;
+      }
+    }
+
     if (!svcMap.has(svc)) svcMap.set(svc, new Map())
     const privMap = svcMap.get(svc)
     if (!privMap.has(priv)) privMap.set(priv, new Map())
@@ -484,7 +492,13 @@ function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Ma
     const svc = (row.SERVICE || '').trim()
     const user = (row.USER_LOGIN || '').trim()
     const role = (row.ROLE_NAME || '').trim()
+    const priv = (row.PRIVILEGE || row.PRIVILEGE_NAME || '').trim()
     if (!svc || !user) continue
+
+    // Filter out cross-service BI Publisher cross-join anomalies
+    if ((priv.startsWith('FOM_') || priv.startsWith('DOO_')) && (role === 'Maintenance Technician' || role === 'Time and Labor Manager REST' || role === 'GSE_HCM_RESTAPI_ACCESS_ROLE')) {
+      continue;
+    }
 
     let isActive = true;
     if (activeStatusMap.size > 0) {
