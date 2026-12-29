@@ -26,6 +26,7 @@ export interface RoleHierarchyRow {
   PRIVILEGE_CODE?: string
   PRIVILEGE_NAME?: string
   EMPLOYEE_LOGIN?: string
+  EMPLOYEE_LOGINS?: string[]
 }
 
 export interface Role {

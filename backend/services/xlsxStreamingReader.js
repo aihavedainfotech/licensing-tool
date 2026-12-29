@@ -364,7 +364,9 @@ function looksLikeUserRoleHeaders(headers) {
  * Streams an XLSX buffer row-by-row across all relevant sheets without loading
  * the uncompressed worksheet XML or all row objects into memory.
  */
-async function streamXlsxRows(buf, onRow) {
+async function streamXlsxRows(buf, onRow, options = {}) {
+  const reuseRowObject = Boolean(options && options.reuseRowObject);
+  const asArray = Boolean(options && options.asArray);
   const entries = parseZipDirectory(buf);
   const workbookXml = await readEntryText(buf, entries.get('xl/workbook.xml'));
   const relsXml = await readEntryText(buf, entries.get('xl/_rels/workbook.xml.rels'));
@@ -373,7 +375,7 @@ async function streamXlsxRows(buf, onRow) {
     throw new Error('No worksheets found inside XLSX file.');
   }
 
-  const sharedStrings = await parseSharedStrings(buf, entries.get('xl/sharedStrings.xml'));
+  let sharedStrings = await parseSharedStrings(buf, entries.get('xl/sharedStrings.xml'));
   let totalRows = 0;
   const parsedSheets = [];
 
@@ -387,6 +389,7 @@ async function streamXlsxRows(buf, onRow) {
     let sheetRows = 0;
     let skipSheet = false;
     let carry = '';
+    const sharedRowObj = reuseRowObject ? {} : null;
     const rowOpenRe = /<row(?:\s[^>]*)?>/g;
 
     for await (const chunk of createEntryTextStream(buf, entry)) {
@@ -425,13 +428,29 @@ async function streamXlsxRows(buf, onRow) {
               return name || `__EMPTY_${idx}`;
             });
             headerKeys = headers;
-            if (sheets.length > 1 && sIdx > 0 && !looksLikeUserRoleHeaders(headerKeys)) {
+            if (options.includeHeaderRow && asArray) {
+              onRow(headers, sheetInfo.name, true);
+            }
+            if (sheets.length > 1 && sIdx > 0 && !options.allowAllSheets && !looksLikeUserRoleHeaders(headerKeys)) {
               skipSheet = true;
               break;
             }
           }
+        } else if (asArray) {
+          let nonEmpty = false;
+          for (let c = 0; c < cells.length; c++) {
+            if (cells[c] !== undefined && cells[c] !== '') {
+              nonEmpty = true;
+              break;
+            }
+          }
+          if (nonEmpty) {
+            onRow(cells, sheetInfo.name, false);
+            sheetRows++;
+            totalRows++;
+          }
         } else {
-          const rowObj = {};
+          const rowObj = sharedRowObj || {};
           let nonEmpty = false;
           for (let c = 0; c < headerKeys.length; c++) {
             const val = cells[c] !== undefined ? cells[c] : '';
@@ -454,6 +473,7 @@ async function streamXlsxRows(buf, onRow) {
     }
   }
 
+  sharedStrings = null;
   return { totalRows, sheets: parsedSheets };
 }
 

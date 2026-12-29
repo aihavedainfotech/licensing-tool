@@ -208,6 +208,26 @@ function normalizeHierarchyRow(row, separator = '>') {
   };
 }
 
+function expandCompactHierarchyRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const expanded = [];
+  for (const raw of rows) {
+    if (raw && Array.isArray(raw.EMPLOYEE_LOGINS)) {
+      const { EMPLOYEE_LOGINS, ...base } = raw;
+      if (EMPLOYEE_LOGINS.length === 0) {
+        expanded.push({ ...base, EMPLOYEE_LOGIN: base.EMPLOYEE_LOGIN || '' });
+      } else {
+        for (const login of EMPLOYEE_LOGINS) {
+          expanded.push({ ...base, EMPLOYEE_LOGIN: login });
+        }
+      }
+    } else {
+      expanded.push(raw);
+    }
+  }
+  return expanded;
+}
+
 function buildHierarchyGraph(rows, options = {}) {
   const separator = options.pathSeparator || '>';
   const nodes = new Map();
@@ -216,7 +236,7 @@ function buildHierarchyGraph(rows, options = {}) {
   const validationErrors = [];
   const cycleRows = [];
 
-  for (const [index, raw] of (rows || []).entries()) {
+  for (const [index, raw] of expandCompactHierarchyRows(rows).entries()) {
     const row = normalizeHierarchyRow(raw, separator);
     if (!row.roleCode) {
       validationErrors.push(`Row ${index + 1}: ROLE_CODE is required.`);
