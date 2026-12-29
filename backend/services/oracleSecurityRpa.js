@@ -19,6 +19,270 @@ function assertLiveOracleWriteAllowed(actionLabel = 'Oracle write operation') {
 // ─── In-memory job tracker ─────────────────────────────────────────────────────
 const activeJobs = new Map();
 
+// ─── Lightweight Live Browser Preview Registry (on-demand, 1 JPEG frame/job) ──
+const livePreviewSessions = new Map();
+const LIVE_PREVIEW_MIN_INTERVAL_MS = 1500;
+const LIVE_PREVIEW_JPEG_QUALITY = 45;
+
+function sanitizePreviewUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    // Strip query string and hash so session/auth tokens never leak in preview metadata
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return s.split('?')[0].split('#')[0].slice(0, 160);
+  }
+}
+
+function registerLivePreviewPage(jobId, page) {
+  if (!jobId || !page) return;
+  livePreviewSessions.set(jobId, {
+    page,
+    lastFrame: null,
+    lastFrameAt: 0,
+    lastCaptureAt: 0,
+    lastUrl: '',
+    lastTitle: '',
+    lastMasked: false,
+    ended: false,
+    capturing: null,
+  });
+}
+
+function unregisterLivePreviewPage(jobId) {
+  const entry = livePreviewSessions.get(jobId);
+  if (!entry) return;
+  entry.page = null;
+  entry.ended = true;
+  // Release cached JPEG frame immediately to keep memory minimal under 512 MB
+  entry.lastFrame = null;
+  entry.capturing = null;
+  // Keep lightweight ended marker briefly so frontend receives ended: true, then drop
+  setTimeout(() => {
+    const cur = livePreviewSessions.get(jobId);
+    if (cur && cur.ended) livePreviewSessions.delete(jobId);
+  }, 5 * 60 * 1000).unref?.();
+}
+
+function isSensitiveAuthUrl(urlStr) {
+  const low = String(urlStr || '').toLowerCase();
+  return (
+    low.includes('identity.oraclecloud.com') ||
+    low.includes('/signin') ||
+    low.includes('/idcs') ||
+    low.includes('obrar.cgi') ||
+    low.includes('/oam/server') ||
+    /\/login(?:[/?#]|$)/.test(low)
+  );
+}
+
+async function captureLivePreviewFrame(jobId, { force = false } = {}) {
+  const job = activeJobs.get(jobId) || null;
+  const entry = livePreviewSessions.get(jobId) || null;
+  const terminalStatuses = new Set(['COMPLETED', 'FAILED', 'PARTIAL', 'MANUAL_REVIEW', 'PENDING_CREATION', 'ROLE_NOT_FOUND', 'APPROVAL_REQUIRED']);
+  const jobEnded = Boolean(job && terminalStatuses.has(String(job.status || '').toUpperCase()));
+
+  if (!job && !entry) {
+    return { ok: false, status: 'NOT_FOUND', ended: true, message: 'RPA job not found.' };
+  }
+  if (entry?.ended || jobEnded) {
+    if (entry && entry.lastFrame) entry.lastFrame = null;
+    return {
+      ok: false,
+      status: 'ENDED',
+      ended: true,
+      jobStatus: job?.status || 'ENDED',
+      message: 'Execution ended — live browser preview stopped.',
+      capturedAt: entry?.lastFrameAt ? new Date(entry.lastFrameAt).toISOString() : null,
+      url: entry?.lastUrl || '',
+    };
+  }
+  if (!entry || !entry.page) {
+    return {
+      ok: false,
+      status: 'INITIALIZING',
+      ended: false,
+      jobStatus: job?.status || 'INITIALIZING',
+      message: 'Launching browser session — waiting for first frame...',
+    };
+  }
+
+  const now = Date.now();
+  if (!force && entry.lastFrame && (now - entry.lastCaptureAt) < LIVE_PREVIEW_MIN_INTERVAL_MS) {
+    return {
+      ok: true,
+      buffer: entry.lastFrame,
+      contentType: 'image/jpeg',
+      capturedAt: new Date(entry.lastFrameAt).toISOString(),
+      url: entry.lastUrl,
+      title: entry.lastTitle,
+      masked: entry.lastMasked,
+      ended: false,
+      cached: true,
+    };
+  }
+
+  if (entry.capturing) {
+    return await entry.capturing;
+  }
+
+  const work = (async () => {
+    const page = entry.page;
+    if (!page || entry.ended) {
+      return { ok: false, status: 'ENDED', ended: true, message: 'Browser session closed.' };
+    }
+
+    let rawUrl = '';
+    try {
+      rawUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+    } catch { /* ignore closed page */ }
+
+    const cleanUrl = sanitizePreviewUrl(rawUrl);
+    entry.lastUrl = cleanUrl;
+
+    // Never expose Oracle Sign-In / IDCS / MFA credentials in live preview frames
+    if (isSensitiveAuthUrl(rawUrl)) {
+      entry.lastFrame = null;
+      entry.lastMasked = true;
+      entry.lastCaptureAt = Date.now();
+      return {
+        ok: false,
+        status: 'MASKED',
+        masked: true,
+        ended: false,
+        url: cleanUrl,
+        capturedAt: new Date(entry.lastCaptureAt).toISOString(),
+        message: 'Authentication screen masked for security.',
+      };
+    }
+
+    let title = '';
+    let maskApplied = false;
+    let authScreenDetected = false;
+    try {
+      const check = await page.evaluate(() => {
+        const bodyLow = String((document.body && (document.body.innerText || document.body.textContent)) || '').toLowerCase();
+        const passVisible = Array.from(document.querySelectorAll('input[type="password"], #password, input[name="password"]')).some((el) => {
+          const r = el.getBoundingClientRect();
+          const st = window.getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden';
+        });
+        const mfaDetected =
+          bodyLow.includes('multi-factor authentication') ||
+          bodyLow.includes('verification code') ||
+          bodyLow.includes('oracle mobile authenticator') ||
+          bodyLow.includes('enter the passcode');
+        if (passVisible || mfaDetected) {
+          return { authScreen: true, title: String(document.title || '').slice(0, 80), masked: false };
+        }
+        // Mask any residual sensitive input fields (password/username/token/secret/email inputs)
+        let styleEl = document.getElementById('__lt_live_preview_mask');
+        if (!styleEl) {
+          styleEl = document.createElement('style');
+          styleEl.id = '__lt_live_preview_mask';
+          styleEl.textContent = [
+            'input[type="password"],',
+            'input[id*="password" i],',
+            'input[name*="password" i],',
+            'input[id*="secret" i],',
+            'input[name*="token" i],',
+            'input[id*="token" i],',
+            'input[id*="userid" i],',
+            'input[name="userid"],',
+            'input[id*="username" i],',
+            'input[type="email"] {',
+            '  filter: blur(8px) !important;',
+            '  color: transparent !important;',
+            '  text-shadow: 0 0 8px rgba(0,0,0,0.8) !important;',
+            '}',
+          ].join('\n');
+          (document.head || document.documentElement).appendChild(styleEl);
+        }
+        return { authScreen: false, title: String(document.title || '').slice(0, 80), masked: true };
+      });
+      authScreenDetected = Boolean(check?.authScreen);
+      title = String(check?.title || '');
+      maskApplied = Boolean(check?.masked);
+      entry.lastTitle = title;
+    } catch { /* ignore evaluation errors during navigation */ }
+
+    if (authScreenDetected) {
+      entry.lastFrame = null;
+      entry.lastMasked = true;
+      entry.lastCaptureAt = Date.now();
+      return {
+        ok: false,
+        status: 'MASKED',
+        masked: true,
+        ended: false,
+        url: cleanUrl,
+        title,
+        capturedAt: new Date(entry.lastCaptureAt).toISOString(),
+        message: 'Authentication or verification screen masked for security.',
+      };
+    }
+
+    try {
+      const buf = await page.screenshot({
+        type: 'jpeg',
+        quality: LIVE_PREVIEW_JPEG_QUALITY,
+        fullPage: false,
+      });
+      entry.lastFrame = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+      entry.lastFrameAt = Date.now();
+      entry.lastCaptureAt = entry.lastFrameAt;
+      entry.lastMasked = maskApplied;
+      return {
+        ok: true,
+        buffer: entry.lastFrame,
+        contentType: 'image/jpeg',
+        capturedAt: new Date(entry.lastFrameAt).toISOString(),
+        url: cleanUrl,
+        title,
+        masked: maskApplied,
+        ended: false,
+        cached: false,
+      };
+    } catch (err) {
+      if (entry.lastFrame) {
+        return {
+          ok: true,
+          buffer: entry.lastFrame,
+          contentType: 'image/jpeg',
+          capturedAt: new Date(entry.lastFrameAt).toISOString(),
+          url: entry.lastUrl,
+          title: entry.lastTitle,
+          masked: entry.lastMasked,
+          ended: false,
+          cached: true,
+        };
+      }
+      return {
+        ok: false,
+        status: 'NAVIGATING',
+        ended: false,
+        url: cleanUrl,
+        message: `Page busy navigating (${err.message || 'waiting for frame'})...`,
+      };
+    } finally {
+      if (maskApplied && entry.page) {
+        await entry.page.evaluate(() => {
+          document.getElementById('__lt_live_preview_mask')?.remove();
+        }).catch(() => {});
+      }
+    }
+  })();
+
+  entry.capturing = work;
+  try {
+    return await work;
+  } finally {
+    if (entry.capturing === work) entry.capturing = null;
+  }
+}
+
 function getJobStatus(jobId) {
   return activeJobs.get(jobId) || null;
 }
@@ -10318,6 +10582,7 @@ async function executeOracleRoleRemediation({
         const probeHeadless = resolveEffectiveHeadless(false);
         probeBrowser = await dLaunch(probeHeadless);
         const probePage = await probeBrowser.newPage();
+        registerLivePreviewPage(jobId, probePage);
         if (typeof probePage.setUserAgent === 'function') {
           await probePage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
         }
@@ -10416,121 +10681,6 @@ async function executeOracleRoleRemediation({
         const discoveredCandidatePaths = [];
         const discoveredCatalog = [...catalog];
         const discoveredImpacts = { ...aggregatePrivilegeImpacts };
-        const discoveredParents = new Set();
-        let combinedDiscoveryStatus = 'NO_PARENTS_CONFIRMED';
-
-        for (const r of targetRoles) {
-          const liveType = await dDetectType(probePage, r.originalRoleName || r.originalRoleCode, r.originalRoleCode, jobId, r.originalRoleType, { podUrl, username, password });
-          if (liveType && liveType !== 'UNKNOWN') {
-            discoveredCatalog.push({ ROLE_CODE: r.originalRoleCode, ROLE_NAME: r.originalRoleName || r.originalRoleCode, ROLE_TYPE: liveType });
-          }
-          if (liveType === 'AGGREGATE_PRIVILEGE') {
-            discoveredImpacts[r.originalRoleCode] = await dInspectAgg(probePage, podUrl, r.originalRoleCode, jobId);
-          } else {
-            // Verify that the supplied granting role actually holds the costed privilege directly
-            const grantCheck = await dInspectRole(probePage, podUrl, r.originalRoleCode, jobId, { requirePrivilege: privilegeToStrip });
-            if (grantCheck.uncertain) {
-              const msg = `Could not verify direct grant of "${privilegeToStrip}" on "${r.originalRoleCode}": ${grantCheck.reasons.join(' | ')}`;
-              const mr = [{ stage: 'VERIFY_DIRECT_GRANT', roleCode: r.originalRoleCode, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
-              updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
-              return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
-            }
-            if (!grantCheck.verified) {
-              const msg = `Rejected grantingRoleCode "${r.originalRoleCode}": costed privilege "${privilegeToStrip}" is not directly granted to this role.`;
-              const mr = [{ stage: 'VERIFY_DIRECT_GRANT', roleCode: r.originalRoleCode, reason: msg }];
-              updateJob(jobId, { status: 'BLOCKED', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
-              return { success: false, status: 'BLOCKED', jobId, roleCodeMap: {}, manualReview: mr };
-            }
-          }
-
-          const selParentClean = String(selectedParentRoleCode || '').trim();
-          const selParentUp = selParentClean.toUpperCase();
-          const liveHier = await dDiscoverHier(probePage, podUrl, r.originalRoleCode, r.originalRoleName || r.originalRoleCode, jobId, { podUrl, username, password, selectedParentRoleCode: selParentClean });
-          if (!liveHier.verified || liveHier.discoveryStatus === 'DISCOVERY_INCOMPLETE') {
-            const msg = liveHier.reason || `Live Oracle hierarchy discovery incomplete for "${r.originalRoleCode}".`;
-            const mr = [{ stage: 'HIERARCHY_DISCOVERY', roleCode: r.originalRoleCode, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
-            updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
-            return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
-          }
-          if (liveHier.discoveryStatus === 'PARENTS_FOUND') combinedDiscoveryStatus = 'PARENTS_FOUND';
-
-          // Strict one-level remediation: inspect ONLY immediate parent nodes (roleCodes[1]),
-          // and when selectedParentRoleCode is supplied, restrict strictly to that exact immediate parent.
-          const allImmediateParentCodeSet = new Set(
-            (liveHier.paths || [])
-              .filter(lp => Array.isArray(lp.roleCodes) && lp.roleCodes.length >= 2)
-              .map(lp => String(lp.roleCodes[1] || '').trim().toUpperCase())
-              .filter(Boolean)
-          );
-          if (selParentUp && !allImmediateParentCodeSet.has(selParentUp)) {
-            const msg = `Selected immediate parent "${selParentClean}" was not found directly inheriting "${r.originalRoleCode}" in live Oracle. Stopped without probing other parents or ancestors.`;
-            appendLog(jobId, `  ⛔ ${msg}`);
-            const mr = [{ stage: 'HIERARCHY_DISCOVERY', roleCode: r.originalRoleCode, parentRoleCode: selParentClean, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
-            updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
-            return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
-          }
-          const immediateParentCodeSet = selParentUp ? new Set([selParentUp]) : allImmediateParentCodeSet;
-          for (const node of liveHier.nodes) {
-            const nodeCodeUp = String(node.roleCode || '').trim().toUpperCase();
-            if (!immediateParentCodeSet.has(nodeCodeUp)) continue;
-            const alreadyTyped = discoveredCatalog.some(c =>
-              String(c.ROLE_CODE || '').trim().toUpperCase() === nodeCodeUp &&
-              c.ROLE_TYPE && String(c.ROLE_TYPE).toUpperCase() !== 'UNKNOWN'
-            );
-            if (alreadyTyped) {
-              appendLog(jobId, `  ℹ Skipping duplicate role-type search for "${node.roleCode}" (verified type already in catalog).`);
-              continue;
-            }
-            appendLog(jobId, `[SEARCH] stage=DETECT_IMMEDIATE_PARENT_TYPE expected=${node.roleCode} actual=${node.roleCode} purpose=Verify immediate parent role type (one-level scope)`);
-            const nt = await dDetectType(probePage, node.roleName || node.roleCode, node.roleCode, jobId, '', { podUrl, username, password });
-            if (nt && nt !== 'UNKNOWN') {
-              discoveredCatalog.push({ ROLE_CODE: node.roleCode, ROLE_NAME: node.roleName || node.roleCode, ROLE_TYPE: nt });
-            }
-          }
-          const empLogins = (r.employees || []).map(e => (typeof e === 'string' ? e : (e.username || e.userLogin || e.login || e.id || e.name || '')).trim()).filter(Boolean);
-          const seenCandidateEdge = new Set();
-          const memberCache = new Map();
-          const pathsToInspect = selParentUp
-            ? (liveHier.paths || []).filter(lp => Array.isArray(lp.roleCodes) && lp.roleCodes.length >= 2 && String(lp.roleCodes[1] || '').trim().toUpperCase() === selParentUp)
-            : (liveHier.paths || []);
-          for (const lp of pathsToInspect) {
-            const immediateParentCode = lp.roleCodes.length >= 2 ? lp.roleCodes[1] : null;
-            const immediateParentName = immediateParentCode
-              ? ((liveHier.nodes.find(n => n.roleCode === immediateParentCode)?.roleName) || immediateParentCode)
-              : '';
-            const assignedCode = immediateParentCode || r.originalRoleCode;
-            const edgeKey = `${r.originalRoleCode.toUpperCase()}|${assignedCode.toUpperCase()}`;
-            if (seenCandidateEdge.has(edgeKey)) continue;
-            seenCandidateEdge.add(edgeKey);
-            const topCode = lp.roleCodes[lp.roleCodes.length - 1];
-
-            // Retrieve verified active direct members for the assigned role (paginated; never samples 15 users or uses placeholders!)
-            let liveDirectUsers = Array.isArray(lp.directAssignedUsers) ? lp.directAssignedUsers : null;
-            let liveInheritedUsers = Array.isArray(lp.assignedUsers) ? lp.assignedUsers : null;
-            let memberDiscoveryVerified = Boolean(liveDirectUsers || liveInheritedUsers);
-            let suspendedDirectUsers = [];
-            if (!memberDiscoveryVerified) {
-              const cacheKey = assignedCode.toUpperCase();
-              if (!memberCache.has(cacheKey)) {
-                const memRes = await dDiscoverMembers({ roleCode: assignedCode, podUrl, username, password }).catch(() => ({
-                  verified: false, activeDirectUsers: [], suspendedDirectUsers: [], directEmployeeCount: 0,
-                }));
-                memberCache.set(cacheKey, memRes);
-              }
-              const memRes = memberCache.get(cacheKey);
-              memberDiscoveryVerified = Boolean(memRes?.verified);
-              suspendedDirectUsers = Array.isArray(memRes?.suspendedDirectUsers) ? memRes.suspendedDirectUsers : [];
-              if (immediateParentCode) {
-                liveDirectUsers = [];
-                liveInheritedUsers = Array.isArray(memRes?.activeDirectUsers) ? memRes.activeDirectUsers : [];
-              } else {
-                liveDirectUsers = Array.isArray(memRes?.activeDirectUsers) ? memRes.activeDirectUsers : [];
-                liveInheritedUsers = [];
-              }
-            }
-            // Never treat uploaded dashboard employees as verified live Oracle membership proof.
-            const effDirectUsers = liveDirectUsers !== null ? liveDirectUsers : [];
-            const effParentUsers = liveInheritedUsers !== null ? liveInheritedUsers : [];
             const directEmployeeCount = immediateParentCode ? effParentUsers.length : effDirectUsers.length;
             const usersForRows = [...new Set([...effDirectUsers, ...effParentUsers])];
             const filteredUsersForRows = empLogins.length > 0
@@ -10737,6 +10887,7 @@ async function executeOracleRoleRemediation({
           _deps,
         });
       } finally {
+        unregisterLivePreviewPage(jobId);
         if (probeBrowser) await probeBrowser.close().catch(() => { });
       }
     }
@@ -11913,6 +12064,7 @@ async function executeValidatedHierarchyPlan({
     const launchDuration = Date.now() - t_launchStart;
     appendLog(jobId, `[${new Date().toISOString()}] Chrome browser launched successfully.`);
     page = await browser.newPage();
+    registerLivePreviewPage(jobId, page);
     if (typeof page.setUserAgent === 'function') {
       await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
     }
@@ -12634,6 +12786,7 @@ async function executeValidatedHierarchyPlan({
     });
     throw err;
   } finally {
+    unregisterLivePreviewPage(jobId);
     if (browser) await browser.close().catch(() => { });
   }
 }
@@ -12680,6 +12833,10 @@ module.exports = {
   isCloudHeadlessForced,
   resolveEffectiveHeadless,
   launchBrowser,
+  registerLivePreviewPage,
+  unregisterLivePreviewPage,
+  captureLivePreviewFrame,
+  sanitizePreviewUrl,
   getJobStatus,
   getAllJobs
 };

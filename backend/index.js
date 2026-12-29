@@ -12,7 +12,7 @@ const XLSX = require('xlsx')
 const multer = require('multer')
 const { PDFParse } = require('pdf-parse')
 const { GoogleGenAI } = require('@google/genai');
-const { executeOracleRoleRemediation, executeHierarchyRemediation, executeValidatedHierarchyPlan, getJobStatus, getAllJobs } = require('./services/oracleSecurityRpa');
+const { executeOracleRoleRemediation, executeHierarchyRemediation, executeValidatedHierarchyPlan, getJobStatus, getAllJobs, captureLivePreviewFrame } = require('./services/oracleSecurityRpa');
 const { buildRemediationPlan, normalizeRoleType } = require('./services/roleHierarchy');
 const { verifyRoleByCode, checkRoleCodeConflictInOracle, verifyRolesBatch, suggestAvailableCustomRole } = require('./services/oracleRoleDiscovery');
 const { isXlsxZipBuffer, streamXlsxRows } = require('./services/xlsxStreamingReader');
@@ -2663,6 +2663,43 @@ app.get('/api/remediation/oracle-status/:jobId', (req, res) => {
     return res.status(404).json({ error: 'RPA Job not found.' });
   }
   return res.json(job);
+});
+
+app.get('/api/remediation/oracle-live-preview/:jobId', requireProofAuth, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  const result = await captureLivePreviewFrame(req.params.jobId);
+  if (result.ok && result.buffer) {
+    res.setHeader('Content-Type', result.contentType || 'image/jpeg');
+    res.setHeader('X-Preview-Masked', result.masked ? '1' : '0');
+    res.setHeader('X-Preview-Ended', '0');
+    res.setHeader('X-Preview-Timestamp', result.capturedAt || '');
+    res.setHeader('X-Preview-Url', result.url || '');
+    return res.status(200).send(result.buffer);
+  }
+  if (result.status === 'NOT_FOUND') {
+    return res.status(404).json({ error: result.message || 'RPA Job not found.', ended: true, status: 'NOT_FOUND' });
+  }
+  if (result.ended) {
+    return res.status(200).json({
+      status: result.status || 'ENDED',
+      ended: true,
+      jobStatus: result.jobStatus || '',
+      message: result.message || 'Execution ended — live preview stopped.',
+      capturedAt: result.capturedAt || null,
+      url: result.url || '',
+    });
+  }
+  return res.status(202).json({
+    status: result.status || 'INITIALIZING',
+    masked: Boolean(result.masked),
+    ended: false,
+    message: result.message || 'Waiting for live browser frame...',
+    capturedAt: result.capturedAt || null,
+    url: result.url || '',
+  });
 });
 
 app.post('/api/remediation/oracle-resume/:jobId', express.json(), async (req, res) => {
