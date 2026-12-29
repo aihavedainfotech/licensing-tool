@@ -130,64 +130,133 @@ interface AltPrivMeta {
 }
 
 /* ─── AI Insight ──────────────────────────────────────── */
+const AI_INSIGHT_CLIENT_TIMEOUT_MS = 25000
+const aiInsightClientCache = new Map<string, any>()
+const MAX_AI_INSIGHT_CLIENT_CACHE = 200
+
+function setAiInsightClientCache(key: string, value: any) {
+  if (aiInsightClientCache.has(key)) aiInsightClientCache.delete(key)
+  while (aiInsightClientCache.size >= MAX_AI_INSIGHT_CLIENT_CACHE) {
+    const oldest = aiInsightClientCache.keys().next().value
+    if (oldest !== undefined) aiInsightClientCache.delete(oldest)
+    else break
+  }
+  aiInsightClientCache.set(key, value)
+}
+
+function forwardRecommendedAlternative(
+  d: any,
+  onRecommendedAlternative?: (alt: AltPrivMeta) => void
+) {
+  if (!onRecommendedAlternative || !d?.alternatePrivilege) return
+  const altCode = String(d.alternatePrivilege).trim()
+  if (!altCode || altCode.toLowerCase() === 'none') return
+  const objType = d.alternatePrivilegeObjectType || 'UNKNOWN'
+  const vStatus = d.alternatePrivilegeVerificationStatus || (objType === 'ROLE' ? 'ROLE_NOT_PRIVILEGE' : 'UNVERIFIED')
+  onRecommendedAlternative({
+    code: altCode,
+    verificationStatus: vStatus,
+    verificationReason: d.alternatePrivilegeVerificationReason || 'Not yet verified against Oracle or licensing catalog.',
+    objectType: objType,
+    candidateSource: d.candidateSource || 'AI',
+  })
+}
+
 function AIInsightPanel({ privilege, service, onRemediate, onRecommendedAlternative }: { privilege: Privilege; service: Service; onRemediate?: () => void; onRecommendedAlternative?: (alt: AltPrivMeta) => void }) {
   const [insight, setInsight] = useState<any>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [retryTick, setRetryTick] = useState(0)
+  const [retryPrivId, setRetryPrivId] = useState<string | null>(null)
+  const [retrySeq, setRetrySeq] = useState(0)
 
   useEffect(() => {
+    const model = localStorage.getItem('modelSuggest') || 'deepseek'
+    const cacheKey = `${privilege.name.trim().toUpperCase()}|${service.name.trim().toLowerCase()}|${model}`
+    const isManualRetry = retrySeq > 0 && retryPrivId === privilege.id
+
+    if (!isManualRetry && aiInsightClientCache.has(cacheKey)) {
+      const cached = aiInsightClientCache.get(cacheKey)
+      setInsight(cached)
+      setError(null)
+      setLoading(false)
+      forwardRecommendedAlternative(cached, onRecommendedAlternative)
+      return
+    }
+
+    if (isManualRetry) {
+      aiInsightClientCache.delete(cacheKey)
+    }
+
     let cancelled = false
+    let timedOut = false
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, AI_INSIGHT_CLIENT_TIMEOUT_MS)
+
     setInsight(null)
     setError(null)
     setLoading(true)
-    const model = localStorage.getItem('modelSuggest') || 'deepseek'
+
     fetch(apiUrl('/api/ai-insight'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ privilegeName: privilege.name, serviceName: service.name, model }),
+      body: JSON.stringify({
+        privilegeName: privilege.name,
+        serviceName: service.name,
+        model,
+        forceRefresh: isManualRetry,
+      }),
+      signal: controller.signal,
     })
       .then(async r => {
         const d = await r.json().catch(() => ({}))
         if (!r.ok) {
+          if (r.status === 504) {
+            throw new Error(d?.error || 'AI Insights timed out on the server. Please click Retry.')
+          }
+          if (r.status === 429) {
+            throw new Error(d?.error || 'AI provider rate limit reached. Wait a moment and click Retry.')
+          }
           throw new Error(d?.error || `AI insight request failed (HTTP ${r.status})`)
         }
         return d
       })
       .then(d => {
-        if (!cancelled) {
-          if (!d || !d.explanation) {
-            setError(d?.error || 'AI service returned an incomplete response. Please try again.')
-            setLoading(false)
-            return
-          }
-          setInsight(d)
+        if (cancelled) return
+        if (!d || !d.explanation) {
+          setError(d?.error || 'AI service returned an incomplete response. Please try again.')
           setLoading(false)
-          if (onRecommendedAlternative && d?.alternatePrivilege) {
-            const altCode = String(d.alternatePrivilege).trim()
-            if (altCode && altCode.toLowerCase() !== 'none') {
-              const objType = d.alternatePrivilegeObjectType || 'UNKNOWN'
-              const vStatus = d.alternatePrivilegeVerificationStatus || (objType === 'ROLE' ? 'ROLE_NOT_PRIVILEGE' : 'UNVERIFIED')
-              onRecommendedAlternative({
-                code: altCode,
-                verificationStatus: vStatus,
-                verificationReason: d.alternatePrivilegeVerificationReason || 'Not yet verified against Oracle or licensing catalog.',
-                objectType: objType,
-                candidateSource: d.candidateSource || 'AI',
-              })
-            }
-          }
+          return
         }
+        setAiInsightClientCache(cacheKey, d)
+        setInsight(d)
+        setLoading(false)
+        forwardRecommendedAlternative(d, onRecommendedAlternative)
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (cancelled) return
+        if (timedOut) {
+          setError(`AI Insights timed out after ${Math.round(AI_INSIGHT_CLIENT_TIMEOUT_MS / 1000)}s. Click Retry to try again.`)
+        } else if (err instanceof DOMException && err.name === 'AbortError') {
+          return
+        } else {
           const msg = err instanceof Error ? err.message : 'Unable to reach AI Insights service.'
           setError(msg)
-          setLoading(false)
         }
+        setLoading(false)
       })
-    return () => { cancelled = true }
-  }, [privilege.id, retryTick])
+      .finally(() => {
+        window.clearTimeout(timer)
+      })
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [privilege.id, privilege.name, service.name, retryPrivId, retrySeq])
 
   function renderText(t: string) {
     if (!t) return null
@@ -245,7 +314,7 @@ function AIInsightPanel({ privilege, service, onRemediate, onRecommendedAlternat
             </div>
             <button
               type="button"
-              onClick={() => setRetryTick(t => t + 1)}
+              onClick={() => { setRetryPrivId(privilege.id); setRetrySeq(s => s + 1) }}
               className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-white border border-red-300 text-red-700 hover:bg-red-100 shrink-0 flex items-center gap-1"
             >
               <RefreshCw size={11} /> Retry
