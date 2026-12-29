@@ -10,6 +10,10 @@ import UserAuditPage from './pages/UserAuditPage'
 import FunctionalConflictsPage from './pages/FunctionalConflictsPage'
 import { FileProvider } from './context/FileContext'
 import { TemplateProvider } from './context/TemplateContext'
+import AuthGate from './components/AuthGate'
+import { installAuthenticatedFetch } from './config/api'
+
+installAuthenticatedFetch()
 
 const pageVariants = {
   initial: { opacity: 0, y: 20 },
@@ -49,7 +53,9 @@ export default function App() {
     <BrowserRouter>
       <TemplateProvider>
         <FileProvider>
-          <AnimatedRoutes />
+          <AuthGate>
+            <AnimatedRoutes />
+          </AuthGate>
         </FileProvider>
       </TemplateProvider>
     </BrowserRouter>

@@ -1,0 +1,27 @@
+{
+  "fixtureKind": "mock",
+  "note": "Hierarchy path supplied in the approved implementation specification. Role names and types remain UNKNOWN pending live Oracle verification.",
+  "privilegeCode": "HWM_MANAGE_TIME_WORK_AREA_PRIV",
+  "rows": [
+    {
+      "PRIVILEGE_CODE": "HWM_MANAGE_TIME_WORK_AREA_PRIV",
+      "PRIVILEGE_NAME": "Manage Time Work Area",
+      "ROLE_NAME": "Time and Labor Manager (mock source node)",
+      "ROLE_CODE": "ORA_HXT_TIME_AND_LABOR_MANAGER_JOB",
+      "ROLE_TYPE": "UNKNOWN",
+      "ROLE_CATEGORY": "UNKNOWN",
+      "RELATIONSHIP_TYPE": "INHERITED",
+      "ASSIGNED_ROLE_NAME": "Time and Labor Manager (view all data)",
+      "ASSIGNED_ROLE_CODE": "TIME_AND_LABOR_MANAGER_-_VIEW_ALL_DATA",
+      "EFFECTIVE_ROLE_TYPE": "UNKNOWN",
+      "HIERARCHY_PATH": "ORA_HXT_TIME_AND_LABOR_MANAGER_JOB > HXT_TIME_AND_LABOR_MANAGER_JOB > TIME_AND_LABOR_MANAGER_-_VIEW_ALL_DATA",
+      "CYCLE_DETECTED": false,
+      "EMPLOYEE_LOGIN": "MOCK_USER"
+    }
+  ],
+  "roleCatalog": [
+    { "ROLE_CODE": "ORA_HXT_TIME_AND_LABOR_MANAGER_JOB", "ROLE_NAME": "Time and Labor Manager (mock source node)", "ROLE_TYPE": "UNKNOWN", "ROLE_CATEGORY": "UNKNOWN" },
+    { "ROLE_CODE": "HXT_TIME_AND_LABOR_MANAGER_JOB", "ROLE_NAME": "Time and Labor Manager (mock intermediate node)", "ROLE_TYPE": "UNKNOWN", "ROLE_CATEGORY": "UNKNOWN" },
+    { "ROLE_CODE": "TIME_AND_LABOR_MANAGER_-_VIEW_ALL_DATA", "ROLE_NAME": "Time and Labor Manager (view all data)", "ROLE_TYPE": "UNKNOWN", "ROLE_CATEGORY": "UNKNOWN" }
+  ]
+}

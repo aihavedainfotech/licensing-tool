@@ -10,16 +10,44 @@ export interface Employee {
   isRemediated?: boolean
 }
 
+export interface RoleHierarchyRow {
+  ROLE_ID?: string
+  ROLE_NAME: string
+  ROLE_CODE: string
+  ROLE_TYPE?: string
+  ROLE_CATEGORY?: string
+  RELATIONSHIP_TYPE?: string
+  ASSIGNED_ROLE_ID?: string
+  ASSIGNED_ROLE_NAME?: string
+  ASSIGNED_ROLE_CODE?: string
+  EFFECTIVE_ROLE_TYPE?: string
+  HIERARCHY_PATH?: string | string[]
+  CYCLE_DETECTED?: boolean | string
+  PRIVILEGE_CODE?: string
+  PRIVILEGE_NAME?: string
+  EMPLOYEE_LOGIN?: string
+}
+
 export interface Role {
   id: string
   name: string
+  /** Exact source role metadata from Oracle, when supplied by the source data. */
+  roleCode?: string
+  roleId?: string
+  roleType?: string
+  roleCategory?: string
+  relationshipType?: string
+  originalRoleName?: string
+  originalRoleCode?: string
+  originalRoleId?: string
+  originalRoleType?: string
+  hierarchyRows?: RoleHierarchyRow[]
   employeeCount: number
   licenseUsed: number
   licenseTotal: number
   employees: Employee[]
   allPrivileges?: string[]   // All privilege codes from Excel data (real, not simulated)
   isRemediated?: boolean
-  originalRoleName?: string
   remediationNote?: string
 }
 
@@ -59,4 +87,5 @@ export interface Service {
 
 export interface ParseResult {
   services: Service[]
+  processedAt?: string
 }

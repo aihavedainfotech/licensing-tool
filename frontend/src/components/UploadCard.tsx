@@ -4,8 +4,10 @@ import {
   XCircle
 } from 'lucide-react'
 
+import { API_BASE_URL, apiUrl, getSessionToken } from '../config/api'
+
 // ── Config ─────────────────────────────────────────────────────────────────
-const SERVER_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001'
+const UPLOAD_ENDPOINT = apiUrl('/api/upload')
 
 // ── Types ──────────────────────────────────────────────────────────────────
 type CardState = 'idle' | 'dragging' | 'uploading' | 'success' | 'error'
@@ -88,7 +90,7 @@ export default function UploadCard({
     const formData = new FormData()
     formData.append('file', file)
 
-    console.log(`[UploadCard] Uploading "${file.name}" (${file.size} bytes) to ${SERVER_URL}/api/upload`)
+    console.log(`[UploadCard] Uploading "${file.name}" (${file.size} bytes) to ${UPLOAD_ENDPOINT}`)
 
     try {
       const { s3Key } = await new Promise<{ s3Key: string; filename: string }>((resolve, reject) => {
@@ -120,7 +122,7 @@ export default function UploadCard({
         })
 
         xhr.addEventListener('error', () => {
-          console.error(`[UploadCard] Network error connecting to ${SERVER_URL}/api/upload`)
+          console.error(`[UploadCard] Network error connecting to ${UPLOAD_ENDPOINT}`)
           reject(new Error('Network error during upload. Could not connect to the backend server.'))
         })
 
@@ -129,7 +131,16 @@ export default function UploadCard({
           reject(new Error('Upload cancelled.'))
         })
 
-        xhr.open('POST', `${SERVER_URL}/api/upload`)
+        xhr.open('POST', UPLOAD_ENDPOINT)
+        // Only attach credentials & session Bearer token when targeting the configured backend API
+        const isBackendTarget = UPLOAD_ENDPOINT === API_BASE_URL || UPLOAD_ENDPOINT.startsWith(`${API_BASE_URL}/`)
+        if (isBackendTarget) {
+          xhr.withCredentials = true
+          const token = getSessionToken()
+          if (token) {
+            xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+          }
+        }
         // NOTE: Do NOT set Content-Type header when using FormData.
         // The browser automatically sets multipart/form-data with the correct boundary parameter.
         xhr.send(formData)
@@ -199,7 +210,7 @@ export default function UploadCard({
     if (fileInfo?.s3Key) {
       try {
         console.log(`[UploadCard] Removing file from S3: ${fileInfo.s3Key}`)
-        await fetch(`${SERVER_URL}/api/file`, {
+        await fetch(apiUrl('/api/file'), {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ s3Key: fileInfo.s3Key }),

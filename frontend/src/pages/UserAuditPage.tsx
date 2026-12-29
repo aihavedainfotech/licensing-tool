@@ -1,19 +1,20 @@
 import { useState, useEffect } from 'react'
-import { 
-  UserCheck, 
-  History, 
-  Search, 
-  Download, 
-  Calendar, 
-  Mail, 
-  User, 
-  ShieldAlert, 
-  CheckCircle2, 
-  XCircle, 
-  Clock, 
-  RefreshCw, 
-  ArrowLeft, 
-  Server, 
+import { API_BASE_URL } from '../config/api'
+import {
+  UserCheck,
+  History,
+  Search,
+  Download,
+  Calendar,
+  Mail,
+  User,
+  ShieldAlert,
+  CheckCircle2,
+  XCircle,
+  Clock,
+  RefreshCw,
+  ArrowLeft,
+  Server,
   Sparkles,
   ChevronRight,
   ChevronLeft,
@@ -96,8 +97,8 @@ export function evaluateRoleActivity(role: RoleAuditItem, threshold: number): {
     isActive,
     status: isActive ? 'Yes' : 'No',
     daysAgo,
-    reason: isActive 
-      ? `Active (${daysAgo}d ago ≤ ${threshold}d threshold)` 
+    reason: isActive
+      ? `Active (${daysAgo}d ago ≤ ${threshold}d threshold)`
       : `Inactive (${daysAgo}d ago > ${threshold}d threshold)`
   }
 }
@@ -134,7 +135,7 @@ interface AuditStats {
   generatedAt: string
 }
 
-const SERVER_URL = 'http://localhost:3001'
+const SERVER_URL = API_BASE_URL
 
 export default function UserAuditPage() {
   const navigate = useNavigate()
@@ -143,7 +144,8 @@ export default function UserAuditPage() {
   const [employees, setEmployees] = useState<EmployeeAuditRecord[]>([])
   const [stats, setStats] = useState<AuditStats | null>(null)
   const [dataSource, setDataSource] = useState<string>('')
-  const [instanceHost, setInstanceHost] = useState<string>('fa-eubg-test-saasfademo1.ds-fa.oraclepdemos.com')
+  const [instanceHost, setInstanceHost] = useState<string>('')
+  const [connectionStatus, setConnectionStatus] = useState<'not_configured' | 'configured' | 'verified' | 'failed'>('not_configured')
   const [error, setError] = useState<string | null>(null)
   const [selectedSessionUser, setSelectedSessionUser] = useState<EmployeeAuditRecord | null>(null)
   const [modalTab, setModalTab] = useState<'roles' | 'sessions'>('roles')
@@ -164,14 +166,22 @@ export default function UserAuditPage() {
   const [sortBy, setSortBy] = useState<SortOption>('name_asc')
   const [exportingCsv, setExportingCsv] = useState(false)
 
-  // Check config on mount
+  // Check config on mount (distinguish configured vs verified vs failed — never fake Connected)
   useEffect(() => {
     fetch(`${SERVER_URL}/api/user-audit/config`)
-      .then(res => res.json())
+      .then(res => res.ok ? res.json() : null)
       .then(cfg => {
-        if (cfg.host) setInstanceHost(cfg.host)
+        if (cfg?.configured && cfg?.host) {
+          setInstanceHost(cfg.host)
+          setConnectionStatus(prev => (prev === 'verified' ? 'verified' : 'configured'))
+        } else {
+          setInstanceHost('')
+          setConnectionStatus('not_configured')
+        }
       })
-      .catch(() => {})
+      .catch(() => {
+        setConnectionStatus(prev => (prev === 'verified' ? 'verified' : 'failed'))
+      })
   }, [])
 
   // Auto-fetch full authoritative assigned roles for selected user popup
@@ -253,9 +263,11 @@ export default function UserAuditPage() {
       }
       setDataSource(result.source || 'oracle_cloud_live_sync')
       if (result.instance?.host) setInstanceHost(result.instance.host)
+      setConnectionStatus('verified')
       setDataLoaded(true)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to sync live with Oracle Cloud'
+      setConnectionStatus('failed')
       setError(msg)
     } finally {
       setLoading(false)
@@ -263,9 +275,9 @@ export default function UserAuditPage() {
   }
 
   async function handleFetchAudit(
-    force = false, 
-    page = currentPage, 
-    size = pageSize, 
+    force = false,
+    page = currentPage,
+    size = pageSize,
     threshold = thresholdDays,
     search = searchQuery,
     sort = sortBy
@@ -291,10 +303,12 @@ export default function UserAuditPage() {
       }
       setDataSource(result.source || 'oracle_demo_instance')
       if (result.instance?.host) setInstanceHost(result.instance.host)
+      setConnectionStatus('verified')
       setCurrentPage(page)
       setDataLoaded(true)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to query Oracle Demo instance audit'
+      setConnectionStatus('failed')
       setError(msg)
     } finally {
       setLoading(false)
@@ -456,19 +470,19 @@ export default function UserAuditPage() {
       console.warn('Backend full CSV export failed, falling back to client-side page export:', err)
       if (!employees.length) return
       const headers = [
-        'Employee Name', 
-        'Username', 
-        'Email', 
+        'Employee Name',
+        'Username',
+        'Email',
         'Person Number',
-        'Creation Date', 
-        'Assigned Roles', 
+        'Creation Date',
+        'Assigned Roles',
         'Per-Role Login Timestamps',
         'Last Logged-In Role',
-        'Last Login Timestamp', 
-        'Last Logout Timestamp', 
+        'Last Login Timestamp',
+        'Last Logout Timestamp',
         'Login Statement',
-        'Activity Status', 
-        'Total Logins', 
+        'Activity Status',
+        'Total Logins',
         'Activity Reason'
       ]
       const rows = filteredEmployees.map(e => [
@@ -507,12 +521,12 @@ export default function UserAuditPage() {
     const roleList: RoleAuditItem[] = user.roleAuditList && user.roleAuditList.length > 0
       ? user.roleAuditList
       : user.assignedRoles.map((r, i) => ({
-          roleName: r,
-          lastLoginDate: i === 0 ? user.lastLoginDate : null,
-          lastLogoutDate: i === 0 ? user.lastLogoutDate : null,
-          isMostRecent: i === 0 && !!user.lastLoginDate,
-          loginCount: i === 0 ? user.loginCount : 0
-        }))
+        roleName: r,
+        lastLoginDate: i === 0 ? user.lastLoginDate : null,
+        lastLogoutDate: i === 0 ? user.lastLogoutDate : null,
+        isMostRecent: i === 0 && !!user.lastLoginDate,
+        loginCount: i === 0 ? user.loginCount : 0
+      }))
 
     const headers = ['Role Name', 'Is Latest Login', 'Last Login Timestamp', 'Last Logout Timestamp', 'Login Count', 'Status']
     const rows = roleList.map(r => [
@@ -540,7 +554,7 @@ export default function UserAuditPage() {
       <Sidebar />
 
       <main className="flex-1 flex flex-col px-4 sm:px-10 py-8 max-w-[1440px] mx-auto w-full overflow-y-auto" style={{ backgroundColor: 'var(--bg, #F4F6FA)' }}>
-        
+
         {/* Navigation Breadcrumb & Back */}
         <div className="flex items-center justify-between mb-6">
           <div className="flex items-center gap-2 text-[13px] font-semibold" style={{ color: 'var(--mut, #586377)' }}>
@@ -552,12 +566,24 @@ export default function UserAuditPage() {
             <span style={{ color: 'var(--ink, #0F1B2D)' }}>User Audit & Activity Intelligence</span>
           </div>
 
-          {/* Demo Instance Connected Badge */}
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-semibold shadow-xs" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#15803d' }}>
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <Server size={13} />
-            <span>Connected: <strong>{instanceHost}</strong></span>
-          </div>
+          {/* Honest Oracle Connection Status Badge */}
+          {(() => {
+            const badgeStyle = connectionStatus === 'verified'
+              ? { bg: '#f0fdf4', border: '#bbf7d0', color: '#15803d', dot: 'bg-emerald-500', label: 'Connection verified' }
+              : connectionStatus === 'failed'
+                ? { bg: '#fef2f2', border: '#fecaca', color: '#b91c1c', dot: 'bg-red-500', label: 'Connection failed' }
+                : connectionStatus === 'configured'
+                  ? { bg: '#eff6ff', border: '#bfdbfe', color: '#1d4ed8', dot: 'bg-blue-500', label: 'Credentials configured (unverified)' }
+                  : { bg: '#fffbeb', border: '#fde68a', color: '#92400e', dot: 'bg-amber-500', label: 'Oracle not configured' }
+            return (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-semibold shadow-xs"
+                style={{ background: badgeStyle.bg, border: `1px solid ${badgeStyle.border}`, color: badgeStyle.color }}>
+                <span className={`w-2 h-2 rounded-full ${badgeStyle.dot}`} />
+                <Server size={13} />
+                <span>{badgeStyle.label}{instanceHost ? `: ` : ''}{instanceHost ? <strong>{instanceHost}</strong> : null}</span>
+              </div>
+            )
+          })()}
         </div>
 
         {/* Page Hero Header */}
@@ -583,7 +609,7 @@ export default function UserAuditPage() {
                   onClick={handleLiveSync}
                   disabled={loading}
                   className="flex items-center justify-center gap-2.5 px-6 py-4 rounded-2xl text-[14px] font-bold text-white shadow-md transition-all duration-300 hover:shadow-lg disabled:opacity-70 disabled:cursor-not-allowed cursor-pointer"
-                  style={{ 
+                  style={{
                     background: 'linear-gradient(135deg, var(--acc, #1D4ED8) 0%, var(--acct, #1B3FA8) 100%)',
                   }}
                   title="Query Oracle Cloud Demo Pod in Real Time"
@@ -776,11 +802,10 @@ export default function UserAuditPage() {
                     <button
                       key={status}
                       onClick={() => setStatusFilter(status)}
-                      className={`px-3.5 py-1.5 rounded-lg text-[12px] font-bold transition-all cursor-pointer ${
-                        statusFilter === status 
-                          ? 'bg-white shadow-xs text-[var(--acc, #1D4ED8)]' 
-                          : 'text-[var(--mut, #586377)] hover:text-[var(--ink, #0F1B2D)]'
-                      }`}
+                      className={`px-3.5 py-1.5 rounded-lg text-[12px] font-bold transition-all cursor-pointer ${statusFilter === status
+                        ? 'bg-white shadow-xs text-[var(--acc, #1D4ED8)]'
+                        : 'text-[var(--mut, #586377)] hover:text-[var(--ink, #0F1B2D)]'
+                        }`}
                     >
                       {status === 'All' ? 'All Users' : `Status: ${status}`}
                     </button>
@@ -870,7 +895,7 @@ export default function UserAuditPage() {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="text-[12px] font-black uppercase tracking-wider" style={{ background: '#fdfbf9', color: 'var(--mut, #586377)', borderBottom: '1px solid var(--line, #E1E6EE)' }}>
-                      <th 
+                      <th
                         onClick={() => handleSortChange(sortBy === 'creation_desc' ? 'creation_asc' : 'creation_desc')}
                         className="py-4 px-6 cursor-pointer select-none hover:text-[var(--acc, #1D4ED8)] transition-colors"
                         title="Click to sort by Creation Date"
@@ -880,7 +905,7 @@ export default function UserAuditPage() {
                           {sortBy === 'creation_desc' ? <ArrowDown size={14} className="text-[var(--acc, #1D4ED8)]" /> : sortBy === 'creation_asc' ? <ArrowUp size={14} className="text-[var(--acc, #1D4ED8)]" /> : <ArrowUpDown size={13} className="opacity-40" />}
                         </div>
                       </th>
-                      <th 
+                      <th
                         onClick={() => handleSortChange(sortBy === 'name_asc' ? 'name_desc' : 'name_asc')}
                         className="py-4 px-6 cursor-pointer select-none hover:text-[var(--acc, #1D4ED8)] transition-colors"
                         title="Click to sort by Employee Name"
@@ -892,7 +917,7 @@ export default function UserAuditPage() {
                       </th>
                       <th className="py-4 px-6">Assigned Roles &amp; Activity</th>
                       <th className="py-4 px-6">Role Last Login &amp; Activity Status</th>
-                      <th 
+                      <th
                         onClick={() => handleSortChange(sortBy === 'active_first' ? 'inactive_first' : 'active_first')}
                         className="py-4 px-4 text-center cursor-pointer select-none hover:text-[var(--acc, #1D4ED8)] transition-colors"
                         title="Click to sort by Activity Status"
@@ -923,19 +948,19 @@ export default function UserAuditPage() {
                         const roleList: RoleAuditItem[] = emp.roleAuditList && emp.roleAuditList.length > 0
                           ? emp.roleAuditList
                           : emp.assignedRoles.map((r, i) => ({
-                              roleName: r,
-                              lastLoginDate: i === 0 ? emp.lastLoginDate : null,
-                              lastLogoutDate: i === 0 ? emp.lastLogoutDate : null,
-                              isMostRecent: i === 0 && !!emp.lastLoginDate,
-                              loginCount: i === 0 ? emp.loginCount : 0
-                            }))
+                            roleName: r,
+                            lastLoginDate: i === 0 ? emp.lastLoginDate : null,
+                            lastLogoutDate: i === 0 ? emp.lastLogoutDate : null,
+                            isMostRecent: i === 0 && !!emp.lastLoginDate,
+                            loginCount: i === 0 ? emp.loginCount : 0
+                          }))
 
                         const roleEvaluation = evaluateUserRoles(roleList, thresholdDays)
                         const isUserActiveUnderThreshold = roleEvaluation.activeCount > 0
 
                         return (
                           <tr key={emp.id} className="hover:bg-[var(--bg, #F4F6FA)]/60 transition-colors">
-                            
+
                             {/* Column 1: Creation Date */}
                             <td className="py-4 px-6 whitespace-nowrap align-top">
                               <div className="flex items-center gap-2.5">
@@ -980,7 +1005,7 @@ export default function UserAuditPage() {
 
                             {/* Column 3: Assigned Roles & Activity Under Threshold (Click to Open Popup) */}
                             <td className="py-4 px-6 max-w-[280px] align-top">
-                              <div 
+                              <div
                                 onClick={() => { setSelectedSessionUser(emp); setModalTab('roles'); }}
                                 className="group p-2.5 -m-1.5 rounded-2xl border border-transparent hover:border-amber-200 hover:bg-amber-50/40 transition-all cursor-pointer space-y-2"
                                 title="Click to view all assigned roles and their threshold activity in popup"
@@ -1016,13 +1041,12 @@ export default function UserAuditPage() {
                                   {emp.assignedRoles.slice(0, 3).map((role, rIdx) => {
                                     const isLastUsed = emp.lastLoginRole && (role.toLowerCase() === emp.lastLoginRole.toLowerCase())
                                     return (
-                                      <span 
-                                        key={rIdx} 
-                                        className={`px-2 py-0.5 rounded text-[11px] font-medium truncate max-w-[210px] ${
-                                          isLastUsed 
-                                            ? 'bg-amber-100 text-amber-900 border border-amber-300 font-bold' 
-                                            : 'bg-[#f5ede5] text-[#4a392d]'
-                                        }`} 
+                                      <span
+                                        key={rIdx}
+                                        className={`px-2 py-0.5 rounded text-[11px] font-medium truncate max-w-[210px] ${isLastUsed
+                                          ? 'bg-amber-100 text-amber-900 border border-amber-300 font-bold'
+                                          : 'bg-[#f5ede5] text-[#4a392d]'
+                                          }`}
                                         title={role}
                                       >
                                         {role}
@@ -1054,14 +1078,14 @@ export default function UserAuditPage() {
                                 }
 
                                 return (
-                                  <div 
+                                  <div
                                     onClick={() => { setSelectedSessionUser(emp); setModalTab('roles'); }}
                                     className="group p-3 rounded-2xl border border-[var(--line, #E1E6EE)] bg-white hover:border-[var(--acc, #1D4ED8)]/50 hover:shadow-xs transition-all cursor-pointer space-y-2"
                                     title="Click to view all role login times and sessions in popup"
                                   >
                                     {/* Role Header & Activity Status */}
                                     <div className="flex items-center justify-between gap-1.5">
-                                      <span 
+                                      <span
                                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 text-amber-900 border border-amber-200 truncate max-w-[180px]"
                                         title={primaryRoleItem.roleName}
                                       >
@@ -1099,8 +1123,8 @@ export default function UserAuditPage() {
                                         <div className="flex items-center justify-between text-[10px] text-[var(--mut, #586377)] pt-0.5">
                                           <span>Logout: {primaryRoleItem.lastLogoutDate ? formatDateTime(primaryRoleItem.lastLogoutDate) : 'Active'}</span>
                                           <span className="font-semibold text-slate-600">
-                                            {primaryRoleItem.daysSinceLastLogin !== null && primaryRoleItem.daysSinceLastLogin !== undefined 
-                                              ? `${primaryRoleItem.daysSinceLastLogin}d ago (${primaryRoleItem.daysSinceLastLogin <= thresholdDays ? `≤${thresholdDays}d` : `>${thresholdDays}d`})` 
+                                            {primaryRoleItem.daysSinceLastLogin !== null && primaryRoleItem.daysSinceLastLogin !== undefined
+                                              ? `${primaryRoleItem.daysSinceLastLogin}d ago (${primaryRoleItem.daysSinceLastLogin <= thresholdDays ? `≤${thresholdDays}d` : `>${thresholdDays}d`})`
                                               : ''}
                                           </span>
                                         </div>
@@ -1157,14 +1181,14 @@ export default function UserAuditPage() {
 
               {/* Enhanced Pagination Controls Bar */}
               <div className="py-4 px-6 bg-[#fdfbf9] border-t border-[var(--line, #E1E6EE)] flex flex-col md:flex-row items-center justify-between gap-4">
-                
+
                 {/* Left: Summary & Page Size Selector */}
                 <div className="flex flex-wrap items-center gap-3 text-xs font-semibold text-[var(--mut, #586377)]">
                   <span>
                     Showing <strong className="text-[var(--ink, #0F1B2D)]">{Math.min((currentPage - 1) * pageSize + 1, totalInstanceUsers)}</strong> – <strong className="text-[var(--ink, #0F1B2D)]">{Math.min(currentPage * pageSize, totalInstanceUsers)}</strong> of <strong className="text-[var(--acc, #1D4ED8)]">{totalInstanceUsers.toLocaleString()}</strong> users
                   </span>
                   <span className="hidden sm:inline text-slate-300">•</span>
-                  
+
                   {/* Page Size Selector */}
                   <div className="flex items-center gap-1.5">
                     <span className="text-slate-500 font-medium">Page Size:</span>
@@ -1216,11 +1240,10 @@ export default function UserAuditPage() {
                           key={idx}
                           onClick={() => onPageChange(p)}
                           disabled={loading}
-                          className={`w-8 h-8 rounded-lg text-xs font-bold transition cursor-pointer ${
-                            currentPage === p
-                              ? 'bg-[var(--acc, #1D4ED8)] text-white shadow-xs'
-                              : 'text-[var(--ink, #0F1B2D)] hover:bg-black/5 border border-[var(--line, #E1E6EE)]'
-                          }`}
+                          className={`w-8 h-8 rounded-lg text-xs font-bold transition cursor-pointer ${currentPage === p
+                            ? 'bg-[var(--acc, #1D4ED8)] text-white shadow-xs'
+                            : 'text-[var(--ink, #0F1B2D)] hover:bg-black/5 border border-[var(--line, #E1E6EE)]'
+                            }`}
                         >
                           {p}
                         </button>
@@ -1291,7 +1314,7 @@ export default function UserAuditPage() {
         {selectedSessionUser && (
           <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 animate-in fade-in duration-200">
             <div className="bg-white rounded-3xl shadow-2xl border border-gray-200 max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95 duration-150">
-              
+
               {/* Modal Header */}
               <div className="px-6 py-5 border-b border-gray-200 flex items-center justify-between" style={{ background: '#fdfbf9' }}>
                 <div className="flex items-center gap-3.5">
@@ -1353,12 +1376,12 @@ export default function UserAuditPage() {
                   const allRoles: RoleAuditItem[] = selectedSessionUser.roleAuditList && selectedSessionUser.roleAuditList.length > 0
                     ? selectedSessionUser.roleAuditList
                     : selectedSessionUser.assignedRoles.map((r, i) => ({
-                        roleName: r,
-                        lastLoginDate: i === 0 ? selectedSessionUser.lastLoginDate : null,
-                        lastLogoutDate: i === 0 ? selectedSessionUser.lastLogoutDate : null,
-                        isMostRecent: i === 0 && !!selectedSessionUser.lastLoginDate,
-                        loginCount: i === 0 ? selectedSessionUser.loginCount : 0
-                      }))
+                      roleName: r,
+                      lastLoginDate: i === 0 ? selectedSessionUser.lastLoginDate : null,
+                      lastLogoutDate: i === 0 ? selectedSessionUser.lastLogoutDate : null,
+                      isMostRecent: i === 0 && !!selectedSessionUser.lastLoginDate,
+                      loginCount: i === 0 ? selectedSessionUser.loginCount : 0
+                    }))
 
                   const modalEvaluation = evaluateUserRoles(allRoles, thresholdDays)
 
@@ -1431,11 +1454,10 @@ export default function UserAuditPage() {
                         <div className="flex items-center gap-1 bg-gray-100/80 p-1 rounded-xl">
                           <button
                             onClick={() => setModalTab('roles')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                              modalTab === 'roles' 
-                                ? 'bg-white text-gray-900 shadow-xs' 
-                                : 'text-gray-500 hover:text-gray-900'
-                            }`}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${modalTab === 'roles'
+                              ? 'bg-white text-gray-900 shadow-xs'
+                              : 'text-gray-500 hover:text-gray-900'
+                              }`}
                           >
                             <KeyRound size={13} className={modalTab === 'roles' ? 'text-[var(--acc, #1D4ED8)]' : 'text-gray-400'} />
                             <span>Role Activity Status (≤{thresholdDays}d)</span>
@@ -1446,11 +1468,10 @@ export default function UserAuditPage() {
 
                           <button
                             onClick={() => setModalTab('sessions')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                              modalTab === 'sessions' 
-                                ? 'bg-white text-gray-900 shadow-xs' 
-                                : 'text-gray-500 hover:text-gray-900'
-                            }`}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${modalTab === 'sessions'
+                              ? 'bg-white text-gray-900 shadow-xs'
+                              : 'text-gray-500 hover:text-gray-900'
+                              }`}
                           >
                             <History size={13} className={modalTab === 'sessions' ? 'text-[var(--acc, #1D4ED8)]' : 'text-gray-400'} />
                             <span>Session Audit Trail</span>
@@ -1519,7 +1540,7 @@ export default function UserAuditPage() {
                                 ) : (
                                   filteredRoles.map((r, idx) => (
                                     <tr key={idx} className={`hover:bg-amber-50/40 transition-colors ${r.isMostRecent ? 'bg-amber-50/20' : ''}`}>
-                                      
+
                                       {/* Role Name */}
                                       <td className="py-3 px-4">
                                         <div className="flex items-center gap-2">
@@ -1594,8 +1615,8 @@ export default function UserAuditPage() {
                                               <XCircle size={12} /> No
                                             </span>
                                             <span className="text-[10px] text-rose-700 font-semibold mt-1">
-                                              {r.daysSinceLastLogin !== null && r.daysSinceLastLogin !== undefined 
-                                                ? `Inactive (${r.daysSinceLastLogin}d ago > ${thresholdDays}d)` 
+                                              {r.daysSinceLastLogin !== null && r.daysSinceLastLogin !== undefined
+                                                ? `Inactive (${r.daysSinceLastLogin}d ago > ${thresholdDays}d)`
                                                 : 'Never used'}
                                             </span>
                                           </div>
@@ -1620,7 +1641,7 @@ export default function UserAuditPage() {
                     {selectedSessionUser.roleLoginSessions && selectedSessionUser.roleLoginSessions.length > 0 ? (
                       <div className="space-y-2.5">
                         {selectedSessionUser.roleLoginSessions.map((session, sIdx) => (
-                          <div 
+                          <div
                             key={sIdx}
                             className="p-4 rounded-2xl border border-gray-200 bg-gray-50/50 hover:bg-white hover:border-amber-300 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs"
                           >

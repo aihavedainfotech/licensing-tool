@@ -1,9 +1,10 @@
-require('dotenv').config()
+const path = require('path')
+require('dotenv').config({ path: path.join(__dirname, '.env') })
 
 const express = require('express')
 const cors = require('cors')
 const fs = require('fs')
-const path = require('path')
+const crypto = require('crypto')
 const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command } = require('@aws-sdk/client-s3')
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner')
 const { v4: uuidv4 } = require('uuid')
@@ -11,7 +12,30 @@ const XLSX = require('xlsx')
 const multer = require('multer')
 const { PDFParse } = require('pdf-parse')
 const { GoogleGenAI } = require('@google/genai');
-const { executeOracleRoleRemediation, executeHierarchyRemediation, getJobStatus, getAllJobs } = require('./services/oracleSecurityRpa');
+const { executeOracleRoleRemediation, executeHierarchyRemediation, executeValidatedHierarchyPlan, getJobStatus, getAllJobs } = require('./services/oracleSecurityRpa');
+const { buildRemediationPlan, normalizeRoleType } = require('./services/roleHierarchy');
+const { verifyRoleByCode, checkRoleCodeConflictInOracle, verifyRolesBatch, suggestAvailableCustomRole } = require('./services/oracleRoleDiscovery');
+const { isXlsxZipBuffer, streamXlsxRows } = require('./services/xlsxStreamingReader');
+
+const hierarchyPlans = new Map();
+
+function checkLiveOracleWriteAllowed() {
+  if (process.env.REMEDIATION_READ_ONLY === 'true') {
+    return {
+      allowed: false,
+      status: 423,
+      error: 'REMEDIATION_READ_ONLY=true is active. Live Oracle write operations are disabled.'
+    };
+  }
+  if (process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED !== 'true') {
+    return {
+      allowed: false,
+      status: 423,
+      error: 'Live Oracle modifications are disabled. Set ORACLE_LIVE_MODIFICATIONS_ENABLED=true in backend/.env to enable RPA writes.'
+    };
+  }
+  return { allowed: true };
+}
 
 const genAI = new GoogleGenAI({
   vertexai: true,
@@ -87,9 +111,16 @@ if (missing.length) {
   process.exit(1)
 }
 
-const PORT = process.env.PORT || 3001
+const PORT = Number(process.env.PORT) || 3001
+const HOST = process.env.HOST || '0.0.0.0'
+const IS_PRODUCTION = process.env.NODE_ENV === 'production'
 const BUCKET = process.env.S3_BUCKET_NAME
-const ORIGIN = process.env.FRONTEND_ORIGIN || 'http://localhost:5173'
+const RAW_FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || (IS_PRODUCTION ? '' : 'http://localhost:5173')
+const CONFIGURED_ORIGINS = RAW_FRONTEND_ORIGIN
+  .split(',')
+  .map(o => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean)
+const ORIGIN = CONFIGURED_ORIGINS[0] || ''
 const CONFIG_S3_KEY = 'config/oracle_fusion_services_privileges.json'
 
 /* Ã¢â€â‚¬Ã¢â€â‚¬ AWS S3 client Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
@@ -106,11 +137,21 @@ const s3 = new S3Client({
 const uploadedBuffersCache = new Map();
 
 function cacheUploadedBuffer(key, buffer) {
+  uploadedBuffersCache.delete(key);
   uploadedBuffersCache.set(key, { buffer, timestamp: Date.now() });
-  // Keep up to 30 recent files, prune expired (> 45 mins)
+  // Prune expired (> 45 mins) and cap total cached buffers to keep V8/RSS memory lean
   const now = Date.now();
   for (const [k, v] of uploadedBuffersCache.entries()) {
     if (now - v.timestamp > 45 * 60 * 1000) uploadedBuffersCache.delete(k);
+  }
+  const MAX_CACHE_BYTES = 150 * 1024 * 1024;
+  let totalBytes = 0;
+  for (const v of uploadedBuffersCache.values()) totalBytes += v.buffer?.length || 0;
+  while ((uploadedBuffersCache.size > 6 || totalBytes > MAX_CACHE_BYTES) && uploadedBuffersCache.size > 1) {
+    const oldestKey = uploadedBuffersCache.keys().next().value;
+    const oldest = uploadedBuffersCache.get(oldestKey);
+    totalBytes -= oldest?.buffer?.length || 0;
+    uploadedBuffersCache.delete(oldestKey);
   }
 }
 
@@ -172,29 +213,338 @@ async function getBuffer(key) {
 /* Ã¢â€â‚¬Ã¢â€â‚¬ Express app Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 const app = express()
 
-const allowedOrigins = [
-  'http://localhost:5173',
-  'http://localhost:5175',
-  ORIGIN,
-]
+const allowedOrigins = new Set(
+  IS_PRODUCTION
+    ? CONFIGURED_ORIGINS
+    : ['http://localhost:5173', 'http://localhost:5175', ...CONFIGURED_ORIGINS]
+)
 
-app.use(cors({
+const corsOptions = {
   origin: function (origin, callback) {
-    if (!origin || origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:') || allowedOrigins.includes(origin)) {
-      callback(null, true)
-    } else {
-      callback(null, ORIGIN)
+    // Allow non-browser requests (health probes, curl, server-to-server) with no Origin header
+    if (!origin) return callback(null, true)
+    const normalized = origin.trim().replace(/\/+$/, '')
+    if (allowedOrigins.has(normalized)) return callback(null, true)
+    // Allow arbitrary localhost / 127.0.0.1 ports ONLY outside production
+    if (!IS_PRODUCTION && (normalized.startsWith('http://localhost:') || normalized.startsWith('http://127.0.0.1:'))) {
+      return callback(null, true)
     }
+    return callback(null, false)
   },
   methods: ['GET', 'POST', 'DELETE', 'PUT', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept', 'Origin'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-API-Key', 'Accept', 'Origin'],
   credentials: true,
-}))
-app.options('*', cors())
+}
+
+app.use(cors(corsOptions))
+app.options('*', cors(corsOptions))
+
+// Application-level session auth & short-lived proof-token protection.
+// Permanent secrets (APP_ADMIN_PASSWORD, API_AUTH_TOKEN, SESSION_SECRET) stay exclusively on the backend.
+const SESSION_COOKIE_NAME = 'lt_session'
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000 // 8 hours
+const PROOF_TOKEN_TTL_MS = 2 * 60 * 60 * 1000 // 2 hours
+const PROOF_SIGNING_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex')
+const authSessions = new Map() // token -> { username, role, createdAt, expiresAt }
+const loginAttemptsByIp = new Map() // ip -> { count, windowStart }
+
+function getAuthConfig() {
+  const adminPassword = String(process.env.APP_ADMIN_PASSWORD || process.env.API_AUTH_TOKEN || '').trim()
+  const adminUsername = String(process.env.APP_ADMIN_USERNAME || 'admin').trim()
+  const apiToken = String(process.env.API_AUTH_TOKEN || '').trim()
+  const authConfigured = Boolean(adminPassword || apiToken)
+  const authRequired = authConfigured || (IS_PRODUCTION && process.env.ALLOW_UNAUTHENTICATED_API !== 'true')
+  return { adminUsername, adminPassword, apiToken, authConfigured, authRequired }
+}
+
+function isSafeTokenEqual(provided, expected) {
+  const a = Buffer.from(String(provided || ''), 'utf8')
+  const b = Buffer.from(String(expected || ''), 'utf8')
+  if (a.length === 0 || a.length !== b.length) return false
+  return crypto.timingSafeEqual(a, b)
+}
+
+function parseCookies(cookieHeader) {
+  const out = {}
+  String(cookieHeader || '').split(';').forEach(part => {
+    const idx = part.indexOf('=')
+    if (idx <= 0) return
+    const k = part.slice(0, idx).trim()
+    const v = part.slice(idx + 1).trim()
+    if (k) out[k] = decodeURIComponent(v)
+  })
+  return out
+}
+
+function createSessionSid(sessionToken) {
+  return crypto.createHash('sha256').update(String(sessionToken || '')).digest('hex').slice(0, 24)
+}
+
+function isAllowedOriginHeader(originHeader) {
+  if (!originHeader) return false
+  let normalized = ''
+  try {
+    const parsed = new URL(originHeader)
+    normalized = `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, '')
+  } catch {
+    normalized = String(originHeader).trim().replace(/\/+$/, '')
+  }
+  if (allowedOrigins.has(normalized)) return true
+  if (!IS_PRODUCTION && (normalized.startsWith('http://localhost:') || normalized.startsWith('http://127.0.0.1:'))) {
+    return true
+  }
+  return false
+}
+
+function createProofToken(username, sid = null) {
+  const payloadObj = {
+    u: String(username || 'user'),
+    sid: sid ? String(sid) : null,
+    exp: Date.now() + PROOF_TOKEN_TTL_MS,
+    scope: 'proofs',
+  }
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url')
+  const sig = crypto.createHmac('sha256', PROOF_SIGNING_SECRET).update(payloadB64).digest('base64url')
+  return `${payloadB64}.${sig}`
+}
+
+function isActiveSessionSid(sid) {
+  if (!sid) return false
+  pruneExpiredSessions()
+  const { authRequired } = getAuthConfig()
+  if (!authRequired && sid === 'local-dev') return true
+  for (const sess of authSessions.values()) {
+    if (sess && sess.sid === sid && sess.expiresAt > Date.now()) return true
+  }
+  return false
+}
+
+function verifyProofToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return false
+  const [payloadB64, sig] = token.split('.')
+  if (!payloadB64 || !sig) return false
+  const expectedSig = crypto.createHmac('sha256', PROOF_SIGNING_SECRET).update(payloadB64).digest('base64url')
+  if (!isSafeTokenEqual(sig, expectedSig)) return false
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'))
+    if (payload.scope !== 'proofs' || Number(payload.exp) <= Date.now()) return false
+    // Fail-closed: proof token must be bound to an active non-revoked session (invalidated on logout)
+    if (!payload.sid || !isActiveSessionSid(payload.sid)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function pruneExpiredSessions() {
+  const now = Date.now()
+  for (const [k, s] of authSessions.entries()) {
+    if (!s || s.expiresAt <= now) authSessions.delete(k)
+  }
+}
+
+function extractRequestAuthUser(req) {
+  pruneExpiredSessions()
+  const { apiToken } = getAuthConfig()
+  const authHeader = String(req.headers.authorization || '')
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : ''
+  const apiKeyHeader = String(req.headers['x-api-key'] || '').trim()
+  const cookies = parseCookies(req.headers.cookie)
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || ''
+
+  // Check opaque server-issued session token first (header or HttpOnly cookie)
+  if (bearerToken && authSessions.has(bearerToken)) {
+    const sess = authSessions.get(bearerToken)
+    if (sess.expiresAt > Date.now()) {
+      return { username: sess.username, role: sess.role, sessionToken: bearerToken, sid: sess.sid, authMethod: 'bearer' }
+    }
+    authSessions.delete(bearerToken)
+  }
+  if (cookieToken && authSessions.has(cookieToken)) {
+    const sess = authSessions.get(cookieToken)
+    if (sess.expiresAt > Date.now()) {
+      return { username: sess.username, role: sess.role, sessionToken: cookieToken, sid: sess.sid, authMethod: 'cookie' }
+    }
+    authSessions.delete(cookieToken)
+  }
+
+  // Server-to-server static API token (never embedded in browser)
+  if (apiToken && (isSafeTokenEqual(bearerToken, apiToken) || isSafeTokenEqual(apiKeyHeader, apiToken))) {
+    return { username: 'api-client', role: 'admin', sessionToken: null, sid: 'api-client', authMethod: 'api-key' }
+  }
+
+  return null
+}
+
+function setSessionCookie(res, token) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000)
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+    IS_PRODUCTION ? 'SameSite=None' : 'SameSite=Lax',
+  ]
+  if (IS_PRODUCTION) attrs.push('Secure')
+  res.setHeader('Set-Cookie', attrs.join('; '))
+}
+
+function clearSessionCookie(res) {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    IS_PRODUCTION ? 'SameSite=None' : 'SameSite=Lax',
+  ]
+  if (IS_PRODUCTION) attrs.push('Secure')
+  res.setHeader('Set-Cookie', attrs.join('; '))
+}
+
+function requireApiAuth(req, res, next) {
+  if (
+    req.method === 'OPTIONS' ||
+    req.path === '/health' ||
+    req.path === '/api/health' ||
+    req.path === '/auth/login' ||
+    req.path === '/auth/logout' ||
+    req.path === '/auth/me'
+  ) {
+    return next()
+  }
+  const { authConfigured, authRequired } = getAuthConfig()
+  if (!authRequired) {
+    req.authUser = { username: 'local-dev', role: 'admin' }
+    return next()
+  }
+  if (!authConfigured) {
+    return res.status(503).json({
+      error: 'API authentication is not configured for production. Set APP_ADMIN_PASSWORD (or API_AUTH_TOKEN) on the backend.',
+    })
+  }
+  const user = extractRequestAuthUser(req)
+  if (user) {
+    // CSRF protection: state-changing requests authenticated solely via cookie must originate from an allowed Origin/Referer
+    const isStateChanging = !['GET', 'HEAD', 'OPTIONS'].includes(req.method)
+    if (isStateChanging && user.authMethod === 'cookie') {
+      const origin = String(req.headers.origin || req.headers.referer || '').trim()
+      if (!isAllowedOriginHeader(origin)) {
+        return res.status(403).json({ error: 'Forbidden: cross-site cookie-authenticated request rejected (CSRF protection).' })
+      }
+    }
+    req.authUser = user
+    return next()
+  }
+  return res.status(401).json({ error: 'Unauthorized: please sign in to access this resource.' })
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.authUser || req.authUser.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden: administrator authorization required.' })
+  }
+  return next()
+}
+
+function requireProofAuth(req, res, next) {
+  const { authRequired, authConfigured } = getAuthConfig()
+  if (!authRequired) return next()
+  if (!authConfigured) return res.status(503).json({ error: 'Authentication not configured.' })
+  const user = extractRequestAuthUser(req)
+  if (user) return next()
+  const proofToken = String(req.query?.pt || '').trim()
+  if (verifyProofToken(proofToken)) return next()
+  return res.status(401).json({ error: 'Unauthorized: sign in to view proof screenshots.' })
+}
 
 app.use(express.json({ limit: '50mb' }))
 app.use(express.urlencoded({ extended: true, limit: '50mb' }))
-app.use('/proofs', express.static(path.join(__dirname, 'public', 'proofs')))
+
+/* ── Application Authentication Routes ──────────────────────────────────────── */
+app.get('/api/auth/me', (req, res) => {
+  const { authRequired, authConfigured } = getAuthConfig()
+  if (!authRequired) {
+    return res.json({
+      authRequired: false,
+      authenticated: true,
+      user: { username: 'local-dev', role: 'admin' },
+      proofToken: createProofToken('local-dev', 'local-dev'),
+    })
+  }
+  if (!authConfigured) {
+    return res.status(503).json({
+      authRequired: true,
+      authenticated: false,
+      user: null,
+      error: 'Authentication is not configured on the backend (set APP_ADMIN_PASSWORD).',
+    })
+  }
+  const user = extractRequestAuthUser(req)
+  if (!user) {
+    return res.json({ authRequired: true, authenticated: false, user: null, proofToken: null })
+  }
+  return res.json({
+    authRequired: true,
+    authenticated: true,
+    user: { username: user.username, role: user.role },
+    proofToken: createProofToken(user.username, user.sid),
+  })
+})
+
+app.post('/api/auth/login', (req, res) => {
+  const { adminUsername, adminPassword, authConfigured } = getAuthConfig()
+  if (!authConfigured) {
+    return res.status(503).json({ error: 'Authentication is not configured on the backend.' })
+  }
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown')
+  const now = Date.now()
+  const rec = loginAttemptsByIp.get(ip) || { count: 0, windowStart: now }
+  if (now - rec.windowStart > 15 * 60 * 1000) {
+    rec.count = 0
+    rec.windowStart = now
+  }
+  if (rec.count >= 10) {
+    return res.status(429).json({ error: 'Too many failed login attempts. Please wait 15 minutes and try again.' })
+  }
+
+  const submittedUser = String(req.body?.username || '').trim()
+  const submittedPass = String(req.body?.password || '')
+  const userOk = isSafeTokenEqual(submittedUser, adminUsername)
+  const passOk = isSafeTokenEqual(submittedPass, adminPassword)
+  if (!userOk || !passOk) {
+    rec.count += 1
+    loginAttemptsByIp.set(ip, rec)
+    return res.status(401).json({ error: 'Invalid username or password.' })
+  }
+
+  loginAttemptsByIp.delete(ip)
+  const token = crypto.randomBytes(32).toString('hex')
+  const sid = createSessionSid(token)
+  const expiresAt = now + SESSION_TTL_MS
+  authSessions.set(token, { username: adminUsername, role: 'admin', sid, createdAt: now, expiresAt })
+  setSessionCookie(res, token)
+  return res.json({
+    authenticated: true,
+    token,
+    user: { username: adminUsername, role: 'admin' },
+    expiresAt: new Date(expiresAt).toISOString(),
+    proofToken: createProofToken(adminUsername, sid),
+  })
+})
+
+app.post('/api/auth/logout', (req, res) => {
+  const user = extractRequestAuthUser(req)
+  if (user?.sessionToken) authSessions.delete(user.sessionToken)
+  clearSessionCookie(res)
+  return res.json({ success: true })
+})
+
+app.use('/api', requireApiAuth)
+app.use('/api/settings/oracle-credentials', requireAdmin)
+app.delete('/api/settings/privileges', requireAdmin)
+app.delete('/api/settings/costsheet', requireAdmin)
+app.use('/api/remediation', requireAdmin)
+app.use('/api/sod/remediate', requireAdmin)
+app.use('/proofs', requireProofAuth, express.static(path.join(__dirname, 'public', 'proofs')))
 
 /* ── Document Upload Multer Configuration ─────────────────────────────────── */
 const documentUpload = multer({
@@ -222,9 +572,18 @@ const documentUpload = multer({
   },
 })
 
-/* ── Health check ───────────────────────────────────────────────────────────── */
+/* ── Health check (Oracle-independent & always public) ──────────────────────── */
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', bucket: BUCKET, region: process.env.AWS_REGION })
+  res.json({
+    status: 'ok',
+    service: 'licensing-tool-backend',
+    environment: IS_PRODUCTION ? 'production' : 'development',
+    uptimeSeconds: Math.round(process.uptime()),
+    timestamp: new Date().toISOString(),
+    bucket: BUCKET,
+    region: process.env.AWS_REGION,
+    readOnlyMode: process.env.REMEDIATION_READ_ONLY === 'true',
+  })
 })
 
 /* ── POST /api/upload
@@ -398,7 +757,7 @@ async function findLatestXlsx() {
 //   - Only privileges listed in the JSON config consume a licence.
 //   - One employee with N costed privileges from the SAME service = 1 licence.
 //   - Output: hierarchy SERVICE → PRIVILEGE_NAME → ROLE_NAME → employees[]
-function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Map(), activeStatusMap = new Map()) {
+function createHierarchyBuilder(costConfig, costData = [], subscribedData = new Map(), activeStatusMap = new Map()) {
   // Handle both Map (legacy) and object { skuMap, nameMap, entries }
   let subSkuMap = new Map();
   let subNameMap = new Map();
@@ -416,9 +775,11 @@ function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Ma
   // Assumes JSON structure: [{ service_name: "...", privileges: ["Priv A", "Priv B"] }]
   // Create a reverse mapping from Privilege -> Array<Service Name>
   const privToServices = new Map()
+  const knownServices = new Set()
   if (Array.isArray(costConfig)) {
     for (const item of costConfig) {
       const sName = (item.service_name || item.serviceName || item.SERVICE || '').trim()
+      if (sName) knownServices.add(sName)
       const privs = Array.isArray(item.privileges) ? item.privileges : (item.PRIVILEGES || [])
       if (sName && privs.length > 0) {
         for (const p of privs) {
@@ -446,60 +807,52 @@ function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Ma
     { color: '#db2777', bg: 'linear-gradient(135deg,#fdf2f8,#fce7f3)' },
   ]
 
-  // Expand rows based on matched privileges
-  const validRows = []
-  for (const row of rows) {
-    const priv = (row.PRIVILEGE || row.PRIVILEGE_NAME || '').trim()
-
-    // Check if we have this privilege in our costed config
-    if (priv && privToServices.has(priv)) {
-      const services = Array.from(privToServices.get(priv))
-      for (const svc of services) {
-        validRows.push({ ...row, SERVICE: svc, PRIVILEGE: priv })
-      }
-    }
-  }
-
-  // Step 1: Build nested maps  SERVICE -> PRIVILEGE_NAME -> ROLE_NAME -> Set<USER_LOGIN>
+  // Step 1: Build nested maps  SERVICE -> PRIVILEGE_NAME -> ROLE_KEY (ROLE_CODE || ROLE_NAME) -> metadata + users
+  // Keep the source Oracle role code, ID, type, and hierarchy rows alongside each display name;
+  // key by roleCode when available so duplicate display names with different codes never collide.
   const svcMap = new Map()
+  const roleMetaMap = new Map()
+  const svcUserMap = new Map()
+  const uniqueSvcSkuPairs = new Map()
 
-  for (const row of validRows) {
-    const svc = (row.SERVICE || '').trim()
-    const user = (row.USER_LOGIN || '').trim()
-    const priv = (row.PRIVILEGE || row.PRIVILEGE_NAME || '').trim()
-    const role = (row.ROLE_NAME || '').trim()
-    if (!svc || !user || !priv) continue
+  function addRow(row) {
+    if (!row) return;
+    const svcRaw = String(row.SERVICE || row['Service Name'] || '').trim()
+    const sku = String(row.SKU || '').trim()
+    if (svcRaw && sku && !uniqueSvcSkuPairs.has(svcRaw)) {
+      uniqueSvcSkuPairs.set(svcRaw, sku)
+    }
+
+    const priv = String(row.PRIVILEGE || row.PRIVILEGE_NAME || '').trim()
+    if (!priv || !privToServices.has(priv)) return;
+
+    const user = String(row.USER_LOGIN || row.EMPLOYEE_LOGIN || '').trim()
+    if (!user) return;
+
+    const privName = String(row.PRIVILEGE_NAME || priv).trim()
+    const role = String(row.ROLE_NAME || '').trim()
+    const roleCode = String(row.ROLE_CODE || '').trim()
+    const roleId = String(row.ROLE_ID || '').trim()
+    const rawRoleType = String(row.ROLE_TYPE || '').trim()
+    const roleType = rawRoleType ? normalizeRoleType(rawRoleType) : ''
+    const roleCategory = String(row.ROLE_CATEGORY || '').trim()
+    const relationshipType = String(row.RELATIONSHIP_TYPE || '').trim().toUpperCase()
+    const assignedRoleId = String(row.ASSIGNED_ROLE_ID || '').trim()
+    const assignedRoleCode = String(row.ASSIGNED_ROLE_CODE || '').trim()
+    const assignedRoleName = String(row.ASSIGNED_ROLE_NAME || '').trim()
+    const effectiveRoleType = String(row.EFFECTIVE_ROLE_TYPE || '').trim()
+    const hierarchyPath = row.HIERARCHY_PATH || ''
+    const cycleDetected = row.CYCLE_DETECTED || false
 
     // Filter out cross-service BI Publisher cross-join anomalies:
     // Order Management REST privileges (FOM_*, DOO_*) do not belong to Maintenance, HCM, or OTL roles
     if (priv.startsWith('FOM_') || priv.startsWith('DOO_')) {
       if (role === 'Maintenance Technician' || role === 'Time and Labor Manager REST' || role === 'GSE_HCM_RESTAPI_ACCESS_ROLE') {
-        continue;
+        return;
       }
     }
 
-    if (!svcMap.has(svc)) svcMap.set(svc, new Map())
-    const privMap = svcMap.get(svc)
-    if (!privMap.has(priv)) privMap.set(priv, new Map())
-    const roleMap = privMap.get(priv)
-    if (!roleMap.has(role)) roleMap.set(role, new Set())
-    roleMap.get(role).add(user)
-  }
-
-  // Step 2: Licence count per service = unique users mapped to the service (across ALL validRows)
-  const svcUserMap = new Map()
-  for (const row of validRows) {
-    const svc = (row.SERVICE || '').trim()
-    const user = (row.USER_LOGIN || '').trim()
-    const role = (row.ROLE_NAME || '').trim()
-    const priv = (row.PRIVILEGE || row.PRIVILEGE_NAME || '').trim()
-    if (!svc || !user) continue
-
-    // Filter out cross-service BI Publisher cross-join anomalies
-    if ((priv.startsWith('FOM_') || priv.startsWith('DOO_')) && (role === 'Maintenance Technician' || role === 'Time and Labor Manager REST' || role === 'GSE_HCM_RESTAPI_ACCESS_ROLE')) {
-      continue;
-    }
-
+    const roleKey = roleCode || role
     let isActive = true;
     if (activeStatusMap.size > 0) {
       const normalizedRole = role.toLowerCase().replace(/_/g, ' ');
@@ -508,190 +861,251 @@ function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Ma
         isActive = activeStatusMap.get(key);
       }
     }
-    if (!isActive) continue;
 
-    if (!svcUserMap.has(svc)) svcUserMap.set(svc, new Set())
-    svcUserMap.get(svc).add(user)
-  }
+    for (const svc of privToServices.get(priv)) {
+      if (!svc) continue;
+      if (isActive) {
+        if (!svcUserMap.has(svc)) svcUserMap.set(svc, new Set())
+        svcUserMap.get(svc).add(user)
+      }
 
-  // Also preserve SKUs from original rows for fallback mapping
-  const svcToSku = new Map()
-  const knownServices = new Set()
-  if (Array.isArray(costConfig)) {
-    for (const item of costConfig) {
-      const sName = (item.service_name || item.serviceName || item.SERVICE || '').trim()
-      if (sName) knownServices.add(sName)
+      if (!svcMap.has(svc)) svcMap.set(svc, new Map())
+      const privMap = svcMap.get(svc)
+      if (!privMap.has(priv)) privMap.set(priv, new Map())
+      const roleMap = privMap.get(priv)
+      if (!roleMap.has(roleKey)) roleMap.set(roleKey, new Set())
+      roleMap.get(roleKey).add(user)
+
+      const metaKey = `${svc}|${priv}|${roleKey}`
+      const existingMeta = roleMetaMap.get(metaKey) || {
+        name: role || roleCode || '(No Role)',
+        roleCode,
+        roleId,
+        roleType: roleType !== 'UNKNOWN' ? roleType : '',
+        roleCategory,
+        relationshipTypes: new Set(),
+        hierarchyRows: [],
+        rowDedup: new Set(),
+      }
+      if (!existingMeta.roleCode && roleCode) existingMeta.roleCode = roleCode
+      if (!existingMeta.roleId && roleId) existingMeta.roleId = roleId
+      if (!existingMeta.roleType && roleType && roleType !== 'UNKNOWN') existingMeta.roleType = roleType
+      if (!existingMeta.roleCategory && roleCategory) existingMeta.roleCategory = roleCategory
+      if (relationshipType) existingMeta.relationshipTypes.add(relationshipType)
+
+      if (roleCode) {
+        const hRow = {
+          PRIVILEGE_CODE: priv,
+          PRIVILEGE_NAME: privName,
+          ROLE_ID: roleId,
+          ROLE_CODE: roleCode,
+          ROLE_NAME: role || roleCode,
+          ROLE_TYPE: roleType || 'UNKNOWN',
+          ROLE_CATEGORY: roleCategory,
+          RELATIONSHIP_TYPE: relationshipType || (hierarchyPath && String(hierarchyPath).includes('>') ? 'INHERITED' : 'DIRECT'),
+          ASSIGNED_ROLE_ID: assignedRoleId,
+          ASSIGNED_ROLE_CODE: assignedRoleCode || roleCode,
+          ASSIGNED_ROLE_NAME: assignedRoleName || role || roleCode,
+          EFFECTIVE_ROLE_TYPE: effectiveRoleType || roleType || 'UNKNOWN',
+          HIERARCHY_PATH: hierarchyPath || roleCode,
+          CYCLE_DETECTED: cycleDetected,
+          EMPLOYEE_LOGIN: user,
+        }
+        const hKey = `${hRow.ROLE_CODE}|${hRow.ASSIGNED_ROLE_CODE}|${hRow.HIERARCHY_PATH}|${hRow.EMPLOYEE_LOGIN}`
+        if (!existingMeta.rowDedup.has(hKey)) {
+          existingMeta.rowDedup.add(hKey)
+          existingMeta.hierarchyRows.push(hRow)
+        }
+      }
+      roleMetaMap.set(metaKey, existingMeta)
     }
   }
 
-  // Fast SKU mapping: only inspect unique service names in dataset
-  const uniqueSvcSkuPairs = new Map()
-  for (const row of rows) {
-    const svcRaw = (row.SERVICE || row['Service Name'] || '').trim()
-    const sku = (row.SKU || '').trim()
-    if (svcRaw && sku && !uniqueSvcSkuPairs.has(svcRaw)) {
-      uniqueSvcSkuPairs.set(svcRaw, sku)
-    }
-  }
-  for (const [svcRaw, sku] of uniqueSvcSkuPairs) {
-    const s1 = svcRaw.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ').trim();
-    for (const knownSvc of knownServices) {
-      const s2 = knownSvc.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ').trim();
-      if (s1 === s2 || s1.replace(/ hosted named user| hosted employee/g, '').trim() === s2.replace(/ hosted named user| hosted employee/g, '').trim()) {
-        svcToSku.set(knownSvc, sku);
+  function finalize() {
+    // Also preserve SKUs from original rows for fallback mapping
+    const svcToSku = new Map()
+    for (const [svcRaw, sku] of uniqueSvcSkuPairs) {
+      const s1 = svcRaw.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ').trim();
+      for (const knownSvc of knownServices) {
+        const s2 = knownSvc.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (s1 === s2 || s1.replace(/ hosted named user| hosted employee/g, '').trim() === s2.replace(/ hosted named user| hosted employee/g, '').trim()) {
+          svcToSku.set(knownSvc, sku);
+        }
       }
     }
-  }
 
-  // Step 3: Build output
-  const services = []
-  let paletteIdx = 0
+    // Step 3: Build output
+    const services = []
+    let paletteIdx = 0
 
-  for (const [svcName, privMap] of svcMap) {
-    const palette = PALETTE[paletteIdx % PALETTE.length]
-    paletteIdx++
+    for (const [svcName, privMap] of svcMap) {
+      const palette = PALETTE[paletteIdx % PALETTE.length]
+      paletteIdx++
 
-    const privileges = []
-    for (const [privName, roleMap] of privMap) {
-      const roles = []
-      for (const [roleName, userSet] of roleMap) {
-        const employees = [...userSet].map((login, i) => {
-          let status = 'active';
-          const normalizedRole = roleName.trim().toLowerCase().replace(/_/g, ' ');
-          const key = `${login.toLowerCase()}|${normalizedRole}`;
-          if (activeStatusMap.has(key)) {
-            status = activeStatusMap.get(key) ? 'active' : 'inactive';
+      const privileges = []
+      for (const [privName, roleMap] of privMap) {
+        const roles = []
+        for (const [roleKey, userSet] of roleMap) {
+          const meta = roleMetaMap.get(`${svcName}|${privName}|${roleKey}`) || {}
+          const roleName = meta.name || roleKey || '(No Role)'
+          const roleCode = meta.roleCode || ''
+          const employees = [...userSet].map((login) => {
+            let status = 'active';
+            const normalizedRole = roleName.trim().toLowerCase().replace(/_/g, ' ');
+            const key = `${login.toLowerCase()}|${normalizedRole}`;
+            if (activeStatusMap.has(key)) {
+              status = activeStatusMap.get(key) ? 'active' : 'inactive';
+            }
+            return {
+              id: login,
+              name: login,
+              email: `${login.toLowerCase()}@corp.com`,
+              department: '',
+              status,
+              avatar: login.slice(0, 2).toUpperCase(),
+            };
+          })
+          const relTypes = meta.relationshipTypes ? [...meta.relationshipTypes] : []
+          const relationshipType = relTypes.length > 1 ? 'BOTH' : (relTypes[0] || '')
+          roles.push({
+            id: `${svcName}|${privName}|${roleKey}`,
+            name: roleName,
+            originalRoleName: roleName,
+            originalRoleCode: roleCode,
+            roleCode,
+            originalRoleId: meta.roleId || '',
+            roleId: meta.roleId || '',
+            originalRoleType: meta.roleType || '',
+            roleType: meta.roleType || '',
+            roleCategory: meta.roleCategory || '',
+            relationshipType,
+            hierarchyRows: meta.hierarchyRows || [],
+            employeeCount: employees.length,
+            licenseUsed: employees.length,
+            licenseTotal: employees.length,
+            employees,
+          })
+        }
+
+        const privUserSet = new Set()
+        for (const r of roles) {
+          for (const emp of r.employees) privUserSet.add(emp.id)
+        }
+        const totalUsersForPriv = privUserSet.size
+        privileges.push({
+          id: `${svcName}|${privName}`,
+          name: privName,
+          description: `${privName} - ${totalUsersForPriv} user${totalUsersForPriv !== 1 ? 's' : ''}`,
+          costPerUser: 0,
+          totalCost: 0,
+          usageCount: totalUsersForPriv,
+          usageLimit: 0,
+          risk: 'medium',
+          roles,
+        })
+      }
+
+      const licenseCount = (svcUserMap.get(svcName) || new Set()).size
+      const sku = svcToSku.get(svcName) || ''
+
+      let unitCost = 0;
+      let finalSku = sku;
+      let minQty = 1;
+      let metric = '';
+
+      if (Array.isArray(costData)) {
+        for (const cd of costData) {
+          const sNameLower = svcName.toLowerCase();
+          const cdNameLower = (cd.serviceName || '').toLowerCase();
+
+          if (
+            (cdNameLower && (sNameLower === cdNameLower || sNameLower.includes(cdNameLower) || cdNameLower.includes(sNameLower))) ||
+            (cd.partNumber && sku && cd.partNumber === sku)
+          ) {
+            unitCost = parseFloat(cd.cost) || 0;
+            if (cd.partNumber) finalSku = cd.partNumber;
+            if (cd.minimumQuantity) minQty = parseInt(cd.minimumQuantity, 10) || 1;
+            if (cd.metric) metric = cd.metric;
+            break;
           }
-          return {
-            id: login,
-            name: login,
-            email: `${login.toLowerCase()}@corp.com`,
-            department: '',
-            status,
-            avatar: login.slice(0, 2).toUpperCase(),
-          };
-        })
-        roles.push({
-          id: `${svcName}|${privName}|${roleName}`,
-          name: roleName || '(No Role)',
-          employeeCount: employees.length,
-          licenseUsed: employees.length,
-          licenseTotal: employees.length,
-          employees,
-        })
+        }
       }
 
-      const privUserSet = new Set()
-      for (const r of roles) {
-        for (const emp of r.employees) privUserSet.add(emp.id)
+      if (minQty < 1) minQty = 1;
+
+      let subscribedQuantity = undefined;
+      if (subSkuMap.has(finalSku)) {
+        subscribedQuantity = subSkuMap.get(finalSku);
+      } else if (sku && subSkuMap.has(sku)) {
+        subscribedQuantity = subSkuMap.get(sku);
+      } else {
+        const cleanSvc = svcName.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ');
+        for (const [sName, info] of subNameMap.entries()) {
+          if (sName === cleanSvc || cleanSvc.includes(sName) || sName.includes(cleanSvc)) {
+            subscribedQuantity = info.qty;
+            if (!finalSku && info.partNumber) finalSku = info.partNumber;
+            break;
+          }
+        }
       }
-      const totalUsersForPriv = privUserSet.size
-      privileges.push({
-        id: `${svcName}|${privName}`,
-        name: privName,
-        description: `${privName} - ${totalUsersForPriv} user${totalUsersForPriv !== 1 ? 's' : ''}`,
-        costPerUser: 0,
-        totalCost: 0,
-        usageCount: totalUsersForPriv,
-        usageLimit: 0,
-        risk: 'medium',
-        roles,
+
+      // MANDATORY RULE: When a SAAS Service Usage Metrics Report is uploaded,
+      // ONLY include services that match contracted subscriptions in the uploaded report!
+      const hasSubscribedReport = subSkuMap.size > 0 || subNameMap.size > 0;
+      if (hasSubscribedReport && subscribedQuantity === undefined) {
+        continue;
+      }
+
+      const billingUnits = licenseCount > 0 ? Math.ceil(licenseCount / minQty) : 0;
+      const billableQuantity = billingUnits * minQty;
+      const totalCost = billingUnits * unitCost;
+
+      const overProvisioned = subscribedQuantity !== undefined ? Math.max(0, billableQuantity - subscribedQuantity) : 0;
+
+      const overageBillingUnits = overProvisioned > 0 ? Math.ceil(overProvisioned / minQty) : 0;
+      const overageCost = overageBillingUnits * unitCost;
+
+      services.push({
+        id: svcName.replace(/[^a-z0-9]/gi, '_').toLowerCase(),
+        name: svcName,
+        sku: finalSku,
+        vendor: '',
+        icon: '🏢',
+        color: palette.color,
+        bgGradient: palette.bg,
+        totalCost: totalCost,
+        licenseCount,
+        billableQuantity,
+        billingUnits,
+        minimumQuantity: minQty,
+        metric,
+        unitCost,
+        overageCost,
+        privilegeCount: privileges.length,
+        overProvisioned: overProvisioned,
+        subscribedQuantity,
+        privileges,
       })
     }
 
-    const licenseCount = (svcUserMap.get(svcName) || new Set()).size
-    const sku = svcToSku.get(svcName) || ''
+    services.sort((a, b) => b.licenseCount - a.licenseCount)
 
-    let unitCost = 0;
-    let finalSku = sku;
-    let minQty = 1;
-    let metric = '';
-
-    if (Array.isArray(costData)) {
-      for (const cd of costData) {
-        // More forgiving name matching logic
-        const sNameLower = svcName.toLowerCase();
-        const cdNameLower = (cd.serviceName || '').toLowerCase();
-
-        if (
-          (cdNameLower && (sNameLower === cdNameLower || sNameLower.includes(cdNameLower) || cdNameLower.includes(sNameLower))) ||
-          (cd.partNumber && sku && cd.partNumber === sku)
-        ) {
-          unitCost = parseFloat(cd.cost) || 0;
-          if (cd.partNumber) finalSku = cd.partNumber;
-          if (cd.minimumQuantity) minQty = parseInt(cd.minimumQuantity, 10) || 1;
-          if (cd.metric) metric = cd.metric;
-          break;
-        }
-      }
+    return {
+      processedAt: new Date().toISOString(),
+      totalLicences: services.reduce((a, s) => a + s.licenseCount, 0),
+      services,
     }
-
-    if (minQty < 1) minQty = 1;
-
-    // Lookup subscribed quantity by SKU or by normalized service name
-    let subscribedQuantity = undefined;
-    if (subSkuMap.has(finalSku)) {
-      subscribedQuantity = subSkuMap.get(finalSku);
-    } else if (sku && subSkuMap.has(sku)) {
-      subscribedQuantity = subSkuMap.get(sku);
-    } else {
-      const cleanSvc = svcName.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ');
-      for (const [sName, info] of subNameMap.entries()) {
-        if (sName === cleanSvc || cleanSvc.includes(sName) || sName.includes(cleanSvc)) {
-          subscribedQuantity = info.qty;
-          if (!finalSku && info.partNumber) finalSku = info.partNumber;
-          break;
-        }
-      }
-    }
-
-    // MANDATORY RULE: When a SAAS Service Usage Metrics Report is uploaded,
-    // ONLY include services that match contracted subscriptions in the uploaded report!
-    const hasSubscribedReport = subSkuMap.size > 0 || subNameMap.size > 0;
-    if (hasSubscribedReport && subscribedQuantity === undefined) {
-      continue;
-    }
-
-    const billingUnits = licenseCount > 0 ? Math.ceil(licenseCount / minQty) : 0;
-    const billableQuantity = billingUnits * minQty;
-    const totalCost = billingUnits * unitCost;
-
-    const overProvisioned = subscribedQuantity !== undefined ? Math.max(0, billableQuantity - subscribedQuantity) : 0;
-
-    // Calculate the actual cost of the over-provisioned units
-    const overageBillingUnits = overProvisioned > 0 ? Math.ceil(overProvisioned / minQty) : 0;
-    const overageCost = overageBillingUnits * unitCost;
-
-    services.push({
-      id: svcName.replace(/[^a-z0-9]/gi, '_').toLowerCase(),
-      name: svcName,
-      sku: finalSku,
-      vendor: '',
-      icon: '🏢',
-      color: palette.color,
-      bgGradient: palette.bg,
-      totalCost: totalCost,
-      licenseCount,
-      billableQuantity,
-      billingUnits,
-      minimumQuantity: minQty,
-      metric,
-      unitCost,
-      overageCost,
-      privilegeCount: privileges.length,
-      overProvisioned: overProvisioned,
-      subscribedQuantity,
-      privileges,
-    })
   }
 
-  services.sort((a, b) => b.licenseCount - a.licenseCount)
+  return { addRow, finalize };
+}
 
-  return {
-    processedAt: new Date().toISOString(),
-    totalLicences: services.reduce((a, s) => a + s.licenseCount, 0),
-    services,
+function buildHierarchy(rows, costConfig, costData = [], subscribedData = new Map(), activeStatusMap = new Map()) {
+  const builder = createHierarchyBuilder(costConfig, costData, subscribedData, activeStatusMap);
+  for (const row of rows) {
+    builder.addRow(row);
   }
+  return builder.finalize();
 }
 
 /* Ã¢â€â‚¬Ã¢â€â‚¬ POST /api/process
@@ -775,24 +1189,54 @@ app.post('/api/process', async (req, res) => {
       }
     }
 
-    // ⚡ 4. Fast Processing: Users & Roles Document
-    console.log(`⚙️  Parsing Users & Roles workbook (dense mode)...`);
-    const wb = XLSX.read(mainBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
-    const sheetName = wb.SheetNames.includes('Sheet1') ? 'Sheet1' : wb.SheetNames[0];
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: '' });
-    console.log(`   Parsed ${rows.length} rows from sheet "${sheetName}"`);
+    // ⚡ 4 & 5. Streaming Processing: Users & Roles Document -> Build Hierarchy
+    const hierarchyStartTime = Date.now();
+    const builder = createHierarchyBuilder(
+      privilegesConfig,
+      costSheetData,
+      { skuMap: subscribedSkuMap, nameMap: subscribedNameMap, entries: subscribedEntries },
+      activeStatusMap
+    );
 
-    // ⚡ 5. Build Hierarchy
-    cachedResult = buildHierarchy(rows, privilegesConfig, costSheetData, { skuMap: subscribedSkuMap, nameMap: subscribedNameMap, entries: subscribedEntries }, activeStatusMap);
+    if (isXlsxZipBuffer(mainBuf)) {
+      console.log(`⚙️  Streaming Users & Roles workbook (zero-DOM multi-sheet mode)...`);
+      const parseStartTime = Date.now();
+      const stats = await streamXlsxRows(mainBuf, (row) => builder.addRow(row));
+      const sheetSummary = stats.sheets.map(s => `${s.name}:${s.rows}`).join(', ');
+      console.log(`   Streamed ${stats.totalRows} rows across ${stats.sheets.length} sheet(s) [${sheetSummary}] in ${Date.now() - parseStartTime}ms`);
+    } else {
+      console.log(`⚙️  Parsing Users & Roles workbook (dense mode)...`);
+      const parseStartTime = Date.now();
+      const wb = XLSX.read(mainBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
+      const sheetName = wb.SheetNames.includes('Sheet1') ? 'Sheet1' : wb.SheetNames[0];
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { defval: '' });
+      console.log(`   Parsed ${rows.length} rows from sheet "${sheetName}" in ${Date.now() - parseStartTime}ms`);
+      for (const row of rows) builder.addRow(row);
+    }
+
+    cachedResult = builder.finalize();
+    console.log(`â±ï¸ [Analysis Engine] Hierarchy built in ${Date.now() - hierarchyStartTime}ms`);
     const totalDuration = Date.now() - startTime;
     console.log(`✅  [Analysis Engine] Completed in ${totalDuration}ms: ${cachedResult.services.length} services, ${cachedResult.totalLicences} licences`);
 
-    // Non-blocking background disk cache write
-    fs.writeFile(ANALYSIS_CACHE_FILE, JSON.stringify(cachedResult), (err) => {
-      if (err) console.warn('Could not persist analysis_results_cache.json in background:', err.message);
-    });
+    const response = { ok: true, services: cachedResult.services.length, totalLicences: cachedResult.totalLicences, durationMs: totalDuration };
+    res.json(response);
 
-    return res.json({ ok: true, services: cachedResult.services.length, totalLicences: cachedResult.totalLicences, durationMs: totalDuration })
+    // Defer serialization as well as disk I/O so a large result cannot delay the response.
+    const resultToPersist = cachedResult;
+    setImmediate(() => {
+      let serialized;
+      try {
+        serialized = JSON.stringify(resultToPersist);
+      } catch (err) {
+        console.warn('Could not serialize analysis_results_cache.json:', err.message);
+        return;
+      }
+      fs.writeFile(ANALYSIS_CACHE_FILE, serialized, (err) => {
+        if (err) console.warn('Could not persist analysis_results_cache.json in background:', err.message);
+      });
+    });
+    return;
   } catch (err) {
     console.error('Error processing file:', err)
     return res.status(500).json({ error: err.message })
@@ -805,6 +1249,185 @@ app.get('/api/analysis-results', async (_req, res) => {
   return res.status(404).json({ error: 'No analysis available. Please upload your XLSX usage report and click Analyse.' })
 })
 
+/* ── AI Insight Helpers (Recommendation separated from Verification) ───────── */
+const AI_NONE_SENTINELS = new Set([
+  '',
+  'none',
+  'n/a',
+  'na',
+  'null',
+  'undefined',
+  'unknown',
+  'none available',
+  'none found',
+  'none suggested',
+  'no alternative',
+  'no alternative found',
+  'no replacement',
+  'no safe replacement',
+  'not applicable',
+  'not available',
+])
+
+function isNoneAlternativeValue(val) {
+  const s = String(val || '').trim().toLowerCase().replace(/[.]+$/, '')
+  return !s || AI_NONE_SENTINELS.has(s)
+}
+
+function findExplicitFreeCatalogAlternative(privilegeName, serviceName, configData) {
+  if (!Array.isArray(configData) || configData.length === 0) return null
+  const origUpper = String(privilegeName || '').trim().toUpperCase()
+  const targetSvc = String(serviceName || '').trim().toLowerCase()
+  const stopWords = new Set(['PRIV', 'ORA', 'HRA', 'HWM', 'PER', 'FOM', 'INV', 'PO', 'AP', 'AR', 'GL', 'CREATE', 'MANAGE', 'EDIT', 'UPDATE', 'DELETE', 'MAINTAIN', 'SUBMIT', 'PROCESS', 'APPROVE', 'BY', 'THE', 'AND', 'FOR', 'OF', 'IN', 'TO', 'WITH'])
+  const tokens = origUpper.split(/[^A-Z0-9]+/).filter(t => t.length >= 4 && !stopWords.has(t))
+  if (tokens.length === 0) return null
+
+  let best = null
+  for (const svc of configData) {
+    const sName = String(svc?.service_name || svc?.serviceName || '').trim().toLowerCase()
+    const svcBonus = targetSvc && (sName === targetSvc || sName.includes(targetSvc) || targetSvc.includes(sName)) ? 2 : 0
+    const list = Array.isArray(svc?.privileges) ? svc.privileges : []
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue
+      const explicitlyFree = entry.costed === false || entry.isFree === true || String(entry.licenseTier || '').toUpperCase() === 'FREE'
+      if (!explicitlyFree) continue
+      const code = String(entry.code || entry.privilege || entry.name || '').trim()
+      if (!code || code.toUpperCase() === origUpper) continue
+      const codeUpper = code.toUpperCase()
+      const hitCount = tokens.filter(tok => codeUpper.includes(tok)).length
+      if (hitCount === 0) continue
+      const readOnlyBonus = /VIEW|READ|INQUIRY|REVIEW/.test(codeUpper) ? 1 : 0
+      const score = hitCount * 2 + svcBonus + readOnlyBonus
+      if (!best || score > best.score) {
+        best = { code, score, serviceName: svc?.service_name || svc?.serviceName || '' }
+      }
+    }
+  }
+  return best
+}
+
+function classifyAlternativePrivilege(candidateCode, declaredObjectType, configData) {
+  const cleanCode = String(candidateCode || '').trim()
+  if (isNoneAlternativeValue(cleanCode)) {
+    return {
+      alternatePrivilege: 'None',
+      alternatePrivilegeObjectType: 'NONE',
+      alternatePrivilegeCosted: 'N/A',
+      alternatePrivilegeVerificationStatus: 'NONE',
+      alternatePrivilegeVerificationReason: 'No functionally suitable alternative was found by AI or the licensing catalog.',
+    }
+  }
+
+  const rawObjType = String(declaredObjectType || '').trim().toUpperCase()
+  const objectType = (rawObjType === 'ROLE' || rawObjType === 'PRIVILEGE')
+    ? rawObjType
+    : (/_(DUTY|JOB|ABSTRACT|ROLE)$/i.test(cleanCode) ? 'ROLE'
+      : (/_PRIV$/i.test(cleanCode) ? 'PRIVILEGE' : 'UNKNOWN'))
+
+  let matchedCosted = false
+  let matchedExplicitFree = false
+  if (Array.isArray(configData)) {
+    const altUpper = cleanCode.toUpperCase()
+    for (const svc of configData) {
+      const list = Array.isArray(svc?.privileges) ? svc.privileges : []
+      for (const entry of list) {
+        if (typeof entry === 'string') {
+          if (entry.trim().toUpperCase() === altUpper) matchedCosted = true
+        } else if (entry && typeof entry === 'object') {
+          const code = String(entry.code || entry.privilege || entry.name || '').trim().toUpperCase()
+          if (code === altUpper) {
+            if (entry.costed === false || entry.isFree === true || String(entry.licenseTier || '').toUpperCase() === 'FREE') {
+              matchedExplicitFree = true
+            } else {
+              matchedCosted = true
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (matchedCosted) {
+    return {
+      alternatePrivilege: cleanCode,
+      alternatePrivilegeObjectType: objectType,
+      alternatePrivilegeCosted: 'Yes',
+      alternatePrivilegeVerificationStatus: 'VERIFIED_COSTED',
+      alternatePrivilegeVerificationReason: 'Verified Costed: present in the costed privileges catalog.',
+    }
+  }
+  if (matchedExplicitFree) {
+    return {
+      alternatePrivilege: cleanCode,
+      alternatePrivilegeObjectType: objectType,
+      alternatePrivilegeCosted: 'No',
+      alternatePrivilegeVerificationStatus: 'VERIFIED_FREE',
+      alternatePrivilegeVerificationReason: 'Verified Free: explicitly classified as free in the licensing catalog.',
+    }
+  }
+  if (objectType === 'ROLE') {
+    return {
+      alternatePrivilege: cleanCode,
+      alternatePrivilegeObjectType: 'ROLE',
+      alternatePrivilegeCosted: 'Unknown',
+      alternatePrivilegeVerificationStatus: 'ROLE_NOT_PRIVILEGE',
+      alternatePrivilegeVerificationReason: 'Role, not a privilege. Verify in Oracle Security Console before adding to a copied role.',
+    }
+  }
+  return {
+    alternatePrivilege: cleanCode,
+    alternatePrivilegeObjectType: objectType,
+    alternatePrivilegeCosted: 'Unknown',
+    alternatePrivilegeVerificationStatus: 'UNVERIFIED',
+    alternatePrivilegeVerificationReason: 'Recommended candidate not yet verified in Oracle or the licensing catalog.',
+  }
+}
+
+function normalizeAiInsightResponse(rawParsed, privilegeName, serviceName, configData) {
+  const parsed = rawParsed && typeof rawParsed === 'object' ? { ...rawParsed } : {}
+  parsed.costedPrivilege = parsed.costedPrivilege || parsed.privilegeName || privilegeName
+  parsed.costedPrivilegeCosted = 'Yes'
+
+  // Preserve the original AI recommendation before any normalization/classification
+  const rawAiAlt = String(
+    parsed.alternatePrivilege ??
+    parsed.alternatePrivilegeCode ??
+    parsed.alternativeName ??
+    parsed.recommendedAlternative ??
+    ''
+  ).trim()
+  parsed.rawAlternatePrivilege = rawAiAlt || 'None'
+
+  let candidateCode = rawAiAlt
+  let candidateSource = isNoneAlternativeValue(rawAiAlt) ? 'NONE' : 'AI'
+  let declaredObjType = parsed.alternatePrivilegeObjectType || parsed.alternativeObjectType || ''
+
+  // Separate catalog fallback when AI returns no candidate — uses ONLY explicit free catalog entries, never fabricates codes
+  if (isNoneAlternativeValue(candidateCode)) {
+    const catalogAlt = findExplicitFreeCatalogAlternative(privilegeName, serviceName, configData)
+    if (catalogAlt) {
+      candidateCode = catalogAlt.code
+      candidateSource = 'CATALOG'
+      declaredObjType = /_(DUTY|JOB|ABSTRACT|ROLE)$/i.test(catalogAlt.code) ? 'ROLE' : 'PRIVILEGE'
+    }
+  }
+
+  const classification = classifyAlternativePrivilege(candidateCode, declaredObjType, configData)
+  Object.assign(parsed, classification, { candidateSource })
+  parsed.costed = 'Yes'
+  parsed.isCostedMessage = 'Costed: Yes (Paid License)'
+
+  if (parsed.impact && (
+    parsed.impact.toLowerCase().includes('will lose access to this feature') ||
+    parsed.impact.toLowerCase().includes('cannot perform this task') ||
+    parsed.impact.trim().length < 15
+  )) {
+    parsed.impact = ''
+  }
+
+  return parsed
+}
+
 /* ── POST /api/ai-insight ────────────────────────────────────────────────────────── */
 app.post('/api/ai-insight', async (req, res) => {
   try {
@@ -815,42 +1438,30 @@ app.post('/api/ai-insight', async (req, res) => {
     // Normalize model name: frontend may send 'deepseek' but API needs 'deepseek-chat'
     const selectedModel = (!model || model === 'deepseek') ? 'deepseek-chat' : model;
 
+    // Recommendation stage ONLY — licensing/existence verification happens separately on backend + Oracle RPA.
     const systemPrompt = `You are an Oracle Fusion Cloud Licensing Expert.
 The user is inquiring about the privilege: "${privilegeName}"${serviceName ? ` under the service "${serviceName}"` : ''}.
 
-Provide the response in two distinct methods inside a strictly formatted JSON object with these exact keys:
+Provide the response in two distinct methods inside a strictly formatted JSON object with these exact keys.
+Focus on functional recommendation only; Oracle existence and licensing verification will be performed separately by our system.
 
 [For Method 1 - Detailed 2-3 Line Narrative]:
 - "explanation": A concise 2 to 3 sentence explanation of what this privilege is and what core business functionality it provides (MUST BE A STRING).
-- "alternative": A concise 1 to 2 sentence recommendation of a free or lower-cost alternative privilege or duty role (MUST BE A STRING).
+- "alternative": A concise 1 to 2 sentence recommendation of the closest functionally suitable lower-cost, read-only, or self-service Oracle privilege or duty role candidate (MUST BE A STRING).
 
 [For Method 2 - Structured Direct Mapping]:
 - "costedPrivilege": "${privilegeName}" (The current privilege being analyzed, MUST BE A STRING).
 - "costedPrivilegeCosted": "Yes" (The current privilege requires a paid license).
-- "alternatePrivilege": The exact name or duty role code of the suggested alternative privilege or duty role (e.g. "HWM_TIME_CARD_ENTRY_DUTY" or "None", MUST BE A STRING).
-- "alternatePrivilegeCosted": "No" (The suggested alternative is free or incurs no extra license fee).
+- "alternatePrivilege": The real Oracle code of the closest functionally suitable lower-cost, view-only, or self-service alternative privilege (preferred) or duty role candidate. Do NOT return "None" merely because you cannot verify its license status — return the best known candidate so our system can verify it. Return "None" only if you genuinely know no real Oracle alternative (never invent fake codes) (MUST BE A STRING).
+- "alternatePrivilegeObjectType": "PRIVILEGE" if it is a functional privilege, "ROLE" if it is a duty/job/abstract role, or "UNKNOWN" if unsure (MUST BE A STRING).
+- "alternatePrivilegeCosted": "Unknown" (verification is performed separately; do not assume it is free).
 - "impact": The specific functional impact on the user if replaced. CRITICAL: If the impact is merely a generic or obvious statement (such as "The user will lose access to this feature" or "Users cannot perform this task"), return an empty string "" instead. Only output text if there is a concrete, valuable functional distinction or edge case to highlight.
 
 Output ONLY valid JSON where EVERY value is a simple string without any markdown code fences.`;
 
     const aiResp = await generateAIContent(selectedModel, systemPrompt, null, 0.2, true);
-    const parsed = JSON.parse(aiResp.content);
-
-    // Normalize fields for clarity
-    parsed.costedPrivilege = parsed.costedPrivilege || parsed.privilegeName || privilegeName;
-    parsed.costedPrivilegeCosted = 'Yes';
-    parsed.alternatePrivilege = parsed.alternatePrivilege || parsed.alternativeName || 'None';
-    parsed.alternatePrivilegeCosted = parsed.alternatePrivilegeCosted || 'No';
-    parsed.costed = 'Yes';
-    parsed.isCostedMessage = 'Costed: Yes (Paid License)';
-
-    if (parsed.impact && (
-      parsed.impact.toLowerCase().includes('will lose access to this feature') ||
-      parsed.impact.toLowerCase().includes('cannot perform this task') ||
-      parsed.impact.trim().length < 15
-    )) {
-      parsed.impact = '';
-    }
+    const parsedRaw = JSON.parse(aiResp.content);
+    const parsed = normalizeAiInsightResponse(parsedRaw, privilegeName, serviceName, cachedPrivilegesConfig);
 
     // Include token usage
     parsed.usage = aiResp.usage;
@@ -1233,14 +1844,6 @@ app.delete('/api/settings/costsheet', async (req, res) => {
 
 /* ── REMEDIATION & ROLE SWAP API ────────────────────────────────────────────── */
 
-function deriveRoleCode(roleName) {
-  if (!roleName) return 'CUSTOM_ROLE_JOB';
-  // If already looks like a code (e.g. ORA_... or contains underscores)
-  const clean = roleName.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
-  if (clean.startsWith('ORA_')) return clean;
-  return `ORA_${clean}_JOB`;
-}
-
 function deriveCustomRoleCode(originalCode, customName) {
   if (customName) {
     const clean = customName.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
@@ -1255,14 +1858,17 @@ function deriveCustomRoleCode(originalCode, customName) {
 
 app.post('/api/remediation/plan', express.json(), async (req, res) => {
   try {
-    const { serviceName, roleName, employeeName, employeeId, costlyPrivilege, customRoleName, customRoleCode } = req.body;
+    const { serviceName, roleName, roleCode, employeeName, employeeId, costlyPrivilege, customRoleName, customRoleCode } = req.body;
 
-    const origRoleName = roleName || 'OTL Administrator US';
-    const origRoleCode = deriveRoleCode(origRoleName);
-    const newRoleName = customRoleName || `XX_${origRoleName}`;
-    const newRoleCode = customRoleCode || deriveCustomRoleCode(origRoleCode, newRoleName);
-    const empName = employeeName || 'Parveen';
-    const empId = employeeId || '100597';
+    const origRoleName = String(roleName || '').trim();
+    const origRoleCode = String(roleCode || '').trim();
+    if (!origRoleName || !origRoleCode) {
+      return res.status(400).json({ error: 'Exact original Oracle roleName and roleCode are required; they cannot be inferred from defaults or display names.' });
+    }
+    const newRoleName = String(customRoleName || `XX_${origRoleName}`).trim();
+    const newRoleCode = String(customRoleCode || deriveCustomRoleCode(origRoleCode, newRoleName)).trim();
+    const empName = String(employeeName || employeeId || '').trim();
+    const empId = String(employeeId || employeeName || '').trim();
 
     // Find all costly privileges under this service for this role if cachedResult exists
     const costlyPrivs = [];
@@ -1270,7 +1876,10 @@ app.post('/api/remediation/plan', express.json(), async (req, res) => {
       const svc = cachedResult.services.find(s => s.name === serviceName || s.id === serviceName);
       if (svc && Array.isArray(svc.privileges)) {
         for (const priv of svc.privileges) {
-          const hasRole = (priv.roles || []).some(r => r.name.toLowerCase() === origRoleName.toLowerCase());
+          const hasRole = (priv.roles || []).some(r =>
+            (r.roleCode && r.roleCode.toUpperCase() === origRoleCode.toUpperCase()) ||
+            r.name.toLowerCase() === origRoleName.toLowerCase()
+          );
           if (hasRole) {
             costlyPrivs.push({
               name: priv.name,
@@ -1282,23 +1891,20 @@ app.post('/api/remediation/plan', express.json(), async (req, res) => {
       }
     }
 
-    // If none found from cache, ensure at least the provided costlyPrivilege or sample default is included
     if (costlyPrivs.length === 0) {
-      if (costlyPrivilege) {
-        costlyPrivs.push({ name: costlyPrivilege, id: costlyPrivilege, costPerUser: 0 });
-      } else {
-        costlyPrivs.push(
-          { name: 'HWM_MANAGE_TIME_WORK_AREA_PRIV', id: 'HWM_MANAGE_TIME_WORK_AREA_PRIV', costPerUser: 0 },
-          { name: 'HWM_TIME_MANAGEMENT_WORK_AREA_PRIV', id: 'HWM_TIME_MANAGEMENT_WORK_AREA_PRIV', costPerUser: 0 }
-        );
+      if (!costlyPrivilege) {
+        return res.status(400).json({ error: 'costlyPrivilege is required when no matching privilege is cached.' });
       }
+      costlyPrivs.push({ name: costlyPrivilege, id: costlyPrivilege, costPerUser: 0 });
     }
 
     // Format Oracle HCM Data Loader (User.dat) syntax
     const hdlLines = [
       'METADATA|UserRole|PersonNumber|RoleCommonName|AddRemoveRole',
-      `MERGE|UserRole|${empId}|${origRoleCode}|REMOVE`,
-      `MERGE|UserRole|${empId}|${newRoleCode}|ADD`,
+      ...(empId ? [
+        `MERGE|UserRole|${empId}|${origRoleCode}|REMOVE`,
+        `MERGE|UserRole|${empId}|${newRoleCode}|ADD`,
+      ] : []),
     ];
     const hdlContent = hdlLines.join('\n');
 
@@ -1307,36 +1913,34 @@ app.post('/api/remediation/plan', express.json(), async (req, res) => {
       method: 'PATCH',
       url: `/hcmRestApi/scim/Roles/<${origRoleCode}_GUID>`,
       headers: { 'Content-Type': 'application/scim+json', 'Authorization': 'Bearer <TOKEN>' },
-      body: { members: [{ value: `<${empName.toUpperCase()}_USER_GUID>`, operation: 'REMOVE' }] }
+      body: { members: [{ value: `<${(empName || 'USER').toUpperCase()}_USER_GUID>`, operation: 'REMOVE' }] }
     };
 
     const scimAssign = {
       method: 'PATCH',
       url: `/hcmRestApi/scim/Roles/<${newRoleCode}_GUID>`,
       headers: { 'Content-Type': 'application/scim+json', 'Authorization': 'Bearer <TOKEN>' },
-      body: { members: [{ value: `<${empName.toUpperCase()}_USER_GUID>`, operation: 'ADD' }] }
+      body: { members: [{ value: `<${(empName || 'USER').toUpperCase()}_USER_GUID>`, operation: 'ADD' }] }
     };
 
     // Format Oracle Security Console SOP
     const sopSteps = [
       `1. Log in to Oracle Fusion Cloud as IT Security Manager.`,
       `2. Navigate to: Navigator > Tools > Security Console > Roles.`,
-      `3. Search for seeded role: "${origRoleName}" (${origRoleCode}).`,
-      `4. Click the Actions menu (down arrow) > Select "Copy Role" > Choose "Copy top role and inherited roles".`,
+      `3. Search for exact Oracle role code: "${origRoleCode}" (${origRoleName}).`,
+      `4. Click the Actions menu (down arrow) > Select "Copy Role" > Choose "Copy top role".`,
       `5. In Step 1 (Basic Information): Set Role Name to "${newRoleName}" and Role Code to "${newRoleCode}".`,
       `6. In Step 2 (Function Security Privileges): Find and DELETE the following costly privileges:\n   ${costlyPrivs.map(p => `• ${p.name}`).join('\n   ')}`,
-      `7. (Optional): Click "Add Function Security Privilege" and add read-only/free duty roles (e.g. HWM_TIME_CARD_ENTRY_DUTY).`,
-      `8. Complete the wizard and click "Submit and Close". Wait ~2 minutes for ES indexes to refresh.`,
-      `9. Run HDL (User.dat) or use User Accounts UI to remove "${origRoleName}" and assign "${newRoleName}" to ${empName}.`,
-      `10. Run Scheduled Process: "Send Pending LDAP Requests" to finalize security synchronization.`
+      `7. Complete the wizard and click "Submit and Close".`,
+      `8. Run HDL (User.dat) or Security Console Users to remove "${origRoleCode}" and assign "${newRoleCode}"${empName ? ` for ${empName}` : ''}.`,
     ];
 
     return res.json({
       success: true,
-      serviceName: serviceName || 'Oracle Fusion Time and Labor Cloud Service',
+      serviceName: serviceName || '',
       originalRole: { name: origRoleName, code: origRoleCode },
       customRole: { name: newRoleName, code: newRoleCode },
-      targetEmployee: { name: empName, id: empId, login: empName.toLowerCase() },
+      targetEmployee: empName ? { name: empName, id: empId, login: empName.toLowerCase() } : null,
       assignmentType: 'DIRECT',
       costlyPrivileges: costlyPrivs,
       hdlContent,
@@ -1363,59 +1967,277 @@ app.post('/api/remediation/download-hdl', express.json(), (req, res) => {
 app.get('/api/remediation/oracle-config', (_req, res) => {
   const host = process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
   const username = process.env.ORACLE_USERNAME;
+  const readOnlyMode = process.env.REMEDIATION_READ_ONLY === 'true';
+  const liveModificationsEnabled = !readOnlyMode && process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED === 'true';
   return res.json({
     configured: Boolean(host && username && process.env.ORACLE_PASSWORD),
     host: host ? host.replace(/^https?:\/\//, '') : null,
     fullHost: host || null,
     username: username || null,
+    readOnlyMode,
+    liveModificationsEnabled,
   });
 });
 
+// Read-only Oracle role & XX_ conflict verification endpoint
+app.post('/api/remediation/verify-roles', express.json(), async (req, res) => {
+  try {
+    const roles = Array.isArray(req.body?.roles) ? req.body.roles : [];
+    if (roles.length === 0) {
+      return res.status(400).json({ error: 'At least one role is required for live Oracle verification.' });
+    }
+    const results = await verifyRolesBatch({
+      roles,
+      podUrl: req.body?.podUrl,
+      username: req.body?.username,
+      password: req.body?.password,
+    });
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
+      if (r.conflictCheck?.conflict) {
+        const src = roles[i] || {};
+        const suggestion = await suggestAvailableCustomRole({
+          baseCode: r.newRoleCode || src.originalRoleCode,
+          baseName: src.newRoleName || src.originalRoleName || r.sourceCheck?.originalRoleName,
+          podUrl: req.body?.podUrl,
+          username: req.body?.username,
+          password: req.body?.password,
+        }).catch(() => null);
+        if (suggestion) {
+          r.suggestedNewRoleCode = suggestion.newRoleCode;
+          r.suggestedNewRoleName = suggestion.newRoleName;
+        }
+      }
+    }
+    const allVerified = results.every(r => r.sourceCheck?.verified);
+    const hasConflicts = results.some(r => r.conflictCheck?.conflict && !r.suggestedNewRoleCode);
+    return res.json({ success: allVerified && !hasConflicts, allVerified, hasConflicts, results });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+function rebuildApprovedPlan(planToExecute, { effectiveAllowAbstract, effectiveAllowAggregate, approvedAggregatePrivileges, aggregateApprovalBindings }) {
+  const rebuildInput = {
+    ...(planToExecute.input || {}),
+    rows: planToExecute.input?.rows || (planToExecute.selectedPaths || []).flatMap(p => (
+      (planToExecute.approvedEmployeeLogins?.length ? planToExecute.approvedEmployeeLogins : ['']).map(login => ({
+        PRIVILEGE_CODE: planToExecute.privilegeCode,
+        PRIVILEGE_NAME: planToExecute.privilegeCode,
+        ROLE_CODE: p.privilegeRoleCode,
+        ROLE_NAME: p.privilegeRoleCode,
+        ROLE_TYPE: p.roleCodes.length === 1 ? 'JOB_ROLE' : 'DUTY_ROLE',
+        ASSIGNED_ROLE_CODE: p.assignedRoleCode,
+        ASSIGNED_ROLE_NAME: p.assignedRoleCode,
+        HIERARCHY_PATH: p.roleCodes.join(' > '),
+        EMPLOYEE_LOGIN: login,
+      }))
+    )),
+    roleCatalog: planToExecute.input?.roleCatalog || (planToExecute.hierarchy?.nodes || []).map(n => ({
+      ROLE_CODE: n.roleCode,
+      ROLE_NAME: n.roleName,
+      ROLE_TYPE: n.roleType,
+      ROLE_CATEGORY: n.roleCategory,
+    })),
+    privilegeCode: planToExecute.privilegeCode,
+    alternativePrivilege: planToExecute.alternativePrivilege,
+    addAlternativePrivilege: planToExecute.addAlternativePrivilege !== undefined
+      ? Boolean(planToExecute.addAlternativePrivilege)
+      : Boolean(planToExecute.alternativePrivilege),
+    grantingRoleCode: planToExecute.grantingRoleCode,
+    approvedAssignedRoleCodes: planToExecute.approvedAssignedRoleCodes?.length ? planToExecute.approvedAssignedRoleCodes : (planToExecute.assignedRoleCodes || []),
+    approvedEmployeeLogins: planToExecute.approvedEmployeeLogins || [],
+    allowAbstractRoles: effectiveAllowAbstract,
+    allowAggregatePrivilegeRemoval: effectiveAllowAggregate,
+    approvedAggregatePrivileges: approvedAggregatePrivileges || planToExecute.input?.approvedAggregatePrivileges || [],
+    aggregateApprovalBindings: Array.isArray(aggregateApprovalBindings) ? aggregateApprovalBindings : (planToExecute.input?.aggregateApprovalBindings || []),
+    autoResolveConflicts: true,
+    scopeMode: 'IMMEDIATE_PARENTS',
+    isolateUnsupportedBranches: true,
+    planId: planToExecute.planId,
+  };
+  return buildRemediationPlan(rebuildInput);
+}
+
+function launchValidatedPlanJob(res, { reqBody = {}, plan, headless, jobPrefix = 'rpa', successMessage }) {
+  const podUrl = reqBody.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
+  const username = reqBody.username || process.env.ORACLE_USERNAME;
+  const password = reqBody.password || process.env.ORACLE_PASSWORD;
+  if (!podUrl || !username || !password) {
+    return res.status(400).json({ error: 'Oracle credentials not configured in backend .env (ORACLE_HOST, ORACLE_USERNAME, ORACLE_PASSWORD).' });
+  }
+  const jobId = `${jobPrefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const freshStart = reqBody?.freshStart !== false;
+  const allowRoleReuse = freshStart ? false : reqBody?.allowRoleReuse === true;
+  const allowStripWithoutAlternative = reqBody?.allowStripWithoutAlternative !== false;
+  executeValidatedHierarchyPlan({
+    jobId, podUrl, username, password, plan, headless: Boolean(headless), approved: true,
+    freshStart,
+    allowRoleReuse,
+    allowStripWithoutAlternative,
+    requireLiveHierarchyCheck: reqBody?.requireLiveHierarchyCheck !== false,
+  }).catch(err => {
+    console.error(`[Oracle RPA] Background execution error on ${jobId}:`, err.message);
+  });
+  return res.json({
+    success: true,
+    jobId,
+    planId: plan.planId,
+    roleCodeMap: plan.roleCodeMap || {},
+    unsupportedBranches: plan.unsupportedBranches || [],
+    coverageSummary: plan.coverageSummary || null,
+    savingsSummary: plan.savingsSummary || null,
+    message: successMessage || `Approved remediation plan initiated for ${plan.proposedRoles?.length || 0} role(s).`,
+  });
+}
+
 app.post('/api/remediation/oracle-auto-clone', express.json(), async (req, res) => {
   try {
-    const podUrl = req.body.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
-    const username = req.body.username || process.env.ORACLE_USERNAME;
-    const password = req.body.password || process.env.ORACLE_PASSWORD;
+    const writeGate = checkLiveOracleWriteAllowed();
+    if (!writeGate.allowed) {
+      return res.status(writeGate.status).json({ error: writeGate.error });
+    }
     const {
+      planId,
+      plan: approvedPlanBody,
+      approved,
       roles,
       originalRoleName,
+      originalRoleCode,
+      originalRoleId,
+      originalRoleType,
       customRoleName,
       customRoleCode,
       privilegeToStrip,
       replacementPrivilege,
       employees,
+      hierarchyRows = [],
+      roleCatalog = [],
+      approvedAssignedRoleCodes = [],
+      selectedGrantingRoleCode = '',
+      selectedParentRoleCode = '',
+      maxImmediateParents = null,
+      roleCapabilities = {},
+      allowAbstractRoles = false,
+      allowAggregatePrivilegeRemoval = false,
+      approvedAggregatePrivileges = [],
+      aggregatePrivilegeImpacts = {},
+      aggregateApprovalBindings = [],
       headless = process.env.ORACLE_PUPPETEER_HEADLESS !== 'false'
-    } = req.body;
+    } = req.body || {};
 
-    if (!podUrl || !username || !password) {
-      return res.status(400).json({ error: 'Oracle credentials not configured in backend .env (ORACLE_HOST, ORACLE_USERNAME, ORACLE_PASSWORD).' });
+    // Explicit approval gate before launching browser or mutating Oracle
+    if (approved !== true && !planId) {
+      return res.status(409).json({
+        error: 'Explicit approval (approved: true) on a validated READY plan is required before executing live Oracle modifications.'
+      });
     }
+
+    const effectiveAllowAbstract = Boolean(
+      allowAbstractRoles ||
+      req.body.allowAbstractRoles ||
+      approvedPlanBody?.allowAbstractRoles ||
+      approvedPlanBody?.input?.allowAbstractRoles
+    );
+
+    // Aggregate privilege removal ALWAYS requires explicit opt-in bound to approved impact — never default true!
+    const effectiveAllowAggregate = Boolean(allowAggregatePrivilegeRemoval === true);
+
+    let planToExecute = approvedPlanBody;
+    if (planToExecute && approved === true) {
+      if (planToExecute.status !== 'READY' && (planToExecute.input || planToExecute.selectedPaths)) {
+        planToExecute = rebuildApprovedPlan(planToExecute, {
+          effectiveAllowAbstract,
+          effectiveAllowAggregate,
+          approvedAggregatePrivileges,
+          aggregateApprovalBindings,
+        });
+      }
+    }
+
+    if (planToExecute && approved === true && planToExecute.status === 'READY') {
+      return launchValidatedPlanJob(res, { reqBody: req.body, plan: planToExecute, headless, jobPrefix: 'rpa' });
+    }
+
+    if (planToExecute && approved === true && planToExecute.status !== 'READY') {
+      return res.status(422).json({
+        error: (planToExecute.validationErrors || []).join(' | ') || `Plan ended in ${planToExecute.status}.`,
+        plan: planToExecute,
+        manualReview: planToExecute.manualReview || [],
+        unsupportedBranches: planToExecute.unsupportedBranches || [],
+      });
+    }
+
+    if (planId) {
+      const record = hierarchyPlans.get(planId);
+      if (!record) return res.status(404).json({ error: 'Hierarchy plan not found.' });
+      if (!record.approvedAt || record.plan.status !== 'READY') {
+        return res.status(409).json({ error: 'Approve the validated READY plan before executing live Oracle modifications.' });
+      }
+      return launchValidatedPlanJob(res, {
+        reqBody: req.body,
+        plan: record.plan,
+        headless,
+        jobPrefix: 'rpa',
+        successMessage: `Unified validated remediation initiated for ${record.plan.proposedRoles.length} role(s).`,
+      });
+    }
+
+    const isAltProvided = replacementPrivilege && !['NONE', 'N/A', 'NA', 'NULL', 'UNDEFINED'].includes(String(replacementPrivilege).trim().toUpperCase());
+    const explicitAddAlt = req.body.addAlternativePrivilege === true;
+    if (explicitAddAlt && !isAltProvided) {
+      return res.status(400).json({ error: 'Approved alternative privilege code is required when addAlternativePrivilege=true.' });
+    }
+    const addAlternativePrivilege = explicitAddAlt || (req.body.addAlternativePrivilege !== false && Boolean(isAltProvided));
+    const altTrimmed = addAlternativePrivilege ? String(replacementPrivilege).trim() : '';
 
     const rawRoles = (Array.isArray(roles) && roles.length > 0)
       ? roles
       : (originalRoleName ? [{
         originalRoleName,
+        originalRoleCode: originalRoleCode || '',
+        originalRoleId: originalRoleId || '',
+        originalRoleType: originalRoleType || '',
         customRoleName: customRoleName || `XX_${originalRoleName}`,
-        customRoleCode: customRoleCode || deriveCustomRoleCode(deriveRoleCode(originalRoleName), customRoleName),
+        customRoleCode: customRoleCode || (originalRoleCode ? deriveCustomRoleCode(originalRoleCode, customRoleName) : ''),
         employees: Array.isArray(employees) ? employees : []
       }] : []);
 
     const targetRoles = rawRoles.map(r => ({
       ...r,
+      originalRoleCode: String(r.originalRoleCode || r.roleCode || '').trim(),
+      originalRoleId: String(r.originalRoleId || r.roleId || '').trim(),
+      originalRoleType: String(r.originalRoleType || r.roleType || '').trim(),
+      newRoleName: String(r.newRoleName || r.customRoleName || '').trim(),
+      newRoleCode: String(r.newRoleCode || r.customRoleCode || '').trim(),
+      customRoleName: String(r.customRoleName || r.newRoleName || '').trim(),
+      customRoleCode: String(r.customRoleCode || r.newRoleCode || '').trim(),
       employees: (Array.isArray(r.employees) && r.employees.length > 0)
         ? r.employees
         : (Array.isArray(employees) && employees.length > 0 ? employees : []),
-      replacementPrivilege: r.replacementPrivilege || replacementPrivilege || null
+      replacementPrivilege: String(r.replacementPrivilege || altTrimmed).trim()
     }));
 
-    if (targetRoles.length === 0 || !privilegeToStrip) {
-      return res.status(400).json({ error: 'At least one role and privilegeToStrip are required.' });
+    const missingSourceCode = targetRoles.find(r => !r.originalRoleCode);
+    const privilegeDrivenMode = Boolean(privilegeToStrip && (targetRoles.length === 0 || missingSourceCode));
+    if (!privilegeToStrip) {
+      return res.status(400).json({ error: 'privilegeToStrip (exact costed privilege code) is required.' });
+    }
+    if (!privilegeDrivenMode && missingSourceCode) {
+      return res.status(400).json({ error: `Exact original Oracle roleCode is required for "${missingSourceCode.originalRoleName}".` });
+    }
+
+    const podUrl = req.body.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
+    const username = req.body.username || process.env.ORACLE_USERNAME;
+    const password = req.body.password || process.env.ORACLE_PASSWORD;
+    if (!podUrl || !username || !password) {
+      return res.status(400).json({ error: 'Oracle credentials not configured in backend .env (ORACLE_HOST, ORACLE_USERNAME, ORACLE_PASSWORD).' });
     }
 
     const jobId = `rpa_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    const primaryRole = targetRoles[0];
+    const primaryRole = targetRoles[0] || { originalRoleName: '', originalRoleCode: '', customRoleName: '', customRoleCode: '' };
 
-    // Launch RPA background execution
+    // Launch unified RPA background execution (mandatory live privilege-driven discovery)
     executeOracleRoleRemediation({
       jobId,
       podUrl,
@@ -1423,10 +2245,28 @@ app.post('/api/remediation/oracle-auto-clone', express.json(), async (req, res) 
       password,
       roles: targetRoles,
       originalRoleName: primaryRole.originalRoleName,
+      grantingRoleCode: req.body.grantingRoleCode || primaryRole.originalRoleCode,
       customRoleName: primaryRole.customRoleName,
       customRoleCode: primaryRole.customRoleCode,
       privilegeToStrip,
-      replacementPrivilege,
+      replacementPrivilege: altTrimmed,
+      addAlternativePrivilege,
+      hierarchyRows: privilegeDrivenMode ? [] : hierarchyRows,
+      requireLiveDiscovery: true,
+      roleCatalog,
+      approvedAssignedRoleCodes: Array.isArray(approvedAssignedRoleCodes) ? approvedAssignedRoleCodes : [],
+      selectedGrantingRoleCode: String(selectedGrantingRoleCode || '').trim(),
+      selectedParentRoleCode: String(selectedParentRoleCode || '').trim(),
+      maxImmediateParents: maxImmediateParents !== null && maxImmediateParents !== undefined ? Number(maxImmediateParents) : null,
+      roleCapabilities: roleCapabilities && typeof roleCapabilities === 'object' ? roleCapabilities : {},
+      approved: true,
+      freshStart: req.body.freshStart !== false,
+      allowRoleReuse: req.body.allowRoleReuse === true ? true : false,
+      allowAbstractRoles: Boolean(allowAbstractRoles),
+      allowAggregatePrivilegeRemoval: effectiveAllowAggregate,
+      approvedAggregatePrivileges: Array.isArray(approvedAggregatePrivileges) ? approvedAggregatePrivileges : [],
+      aggregatePrivilegeImpacts: aggregatePrivilegeImpacts || {},
+      aggregateApprovalBindings: Array.isArray(aggregateApprovalBindings) ? aggregateApprovalBindings : [],
       employees: (Array.isArray(primaryRole.employees) && primaryRole.employees.length > 0)
         ? primaryRole.employees
         : (Array.isArray(employees) ? employees : []),
@@ -1438,11 +2278,12 @@ app.post('/api/remediation/oracle-auto-clone', express.json(), async (req, res) 
     return res.json({
       success: true,
       jobId,
-      message: `Oracle Cloud RPA automation initiated for ${targetRoles.length} role(s).`,
+      message: `Oracle Cloud unified RPA automation initiated for ${targetRoles.length} role(s).`,
       rolesCount: targetRoles.length,
       targetRoles,
       target: {
         originalRoleName: primaryRole.originalRoleName,
+        originalRoleCode: primaryRole.originalRoleCode,
         customRoleName: primaryRole.customRoleName,
         customRoleCode: primaryRole.customRoleCode,
         privilegeToStrip
@@ -1464,6 +2305,51 @@ app.get('/api/remediation/oracle-status/:jobId', (req, res) => {
     return res.status(404).json({ error: 'RPA Job not found.' });
   }
   return res.json(job);
+});
+
+app.post('/api/remediation/oracle-resume/:jobId', express.json(), async (req, res) => {
+  try {
+    const writeGate = checkLiveOracleWriteAllowed();
+    if (!writeGate.allowed) {
+      return res.status(writeGate.status).json({ error: writeGate.error });
+    }
+    if (req.body?.approved !== true) {
+      return res.status(409).json({ error: 'Explicit approval (approved: true) is required to resume live remediation.' });
+    }
+    const prevJob = getJobStatus(req.params.jobId);
+    if (!prevJob || !prevJob.plan || !prevJob.journal) {
+      return res.status(404).json({ error: 'No resumable remediation checkpoint found for this job.' });
+    }
+    const podUrl = req.body.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
+    const username = req.body.username || process.env.ORACLE_USERNAME;
+    const password = req.body.password || process.env.ORACLE_PASSWORD;
+    if (!podUrl || !username || !password) {
+      return res.status(400).json({ error: 'Oracle credentials not configured in backend .env.' });
+    }
+    const newJobId = `rpa_resume_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    executeValidatedHierarchyPlan({
+      jobId: newJobId,
+      podUrl,
+      username,
+      password,
+      plan: prevJob.plan,
+      resumeJournal: prevJob.journal,
+      resumedFromJobId: req.params.jobId,
+      headless: req.body?.headless !== undefined ? Boolean(req.body.headless) : process.env.ORACLE_PUPPETEER_HEADLESS !== 'false',
+      approved: true,
+      requireLiveHierarchyCheck: Boolean(req.body?.requireLiveHierarchyCheck === true),
+    }).catch(err => {
+      console.error(`[Oracle RPA Resume] Background error on ${newJobId}:`, err.message);
+    });
+    return res.json({
+      success: true,
+      jobId: newJobId,
+      resumedFromJobId: req.params.jobId,
+      message: `Resuming remediation from checkpoint (${(prevJob.journal.operations || []).length} recorded operation(s)).`,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 /* ── HIERARCHY REMEDIATION ENDPOINT ──────────────────────────────────────────
@@ -1493,8 +2379,136 @@ app.get('/api/remediation/oracle-status/:jobId', (req, res) => {
  *        If inherited → copy parent role too, replace seeded service with XX_,
  *                       then swap user's role assignment
  * ─────────────────────────────────────────────────────────────────────────── */
+app.post('/api/remediation/hierarchy/plan', express.json(), async (req, res) => {
+  try {
+    const input = {
+      ...(req.body || {}),
+      scopeMode: 'IMMEDIATE_PARENTS',
+      isolateUnsupportedBranches: true,
+    };
+    if (req.body?.addAlternativePrivilege !== undefined) {
+      input.addAlternativePrivilege = Boolean(req.body.addAlternativePrivilege);
+    }
+    if (input.verifyWithOracle === true && Array.isArray(input.rows) && input.rows.length > 0) {
+      const uniqueCodes = [...new Set(input.rows.flatMap(r => {
+        const pathCodes = String(r.HIERARCHY_PATH || r.hierarchyPath || '').split('>').map(s => s.trim()).filter(Boolean);
+        return [r.ROLE_CODE || r.roleCode, r.ASSIGNED_ROLE_CODE || r.assignedRoleCode, ...pathCodes].filter(Boolean);
+      }))];
+      const verifiedCatalog = Array.isArray(input.roleCatalog) ? [...input.roleCatalog] : [];
+      for (const code of uniqueCodes) {
+        const resOracle = await verifyRoleByCode({ roleCode: code });
+        if (resOracle.verified) {
+          verifiedCatalog.push({
+            ROLE_ID: resOracle.originalRoleId,
+            ROLE_CODE: resOracle.originalRoleCode,
+            ROLE_NAME: resOracle.originalRoleName,
+            ROLE_TYPE: resOracle.originalRoleType,
+            ROLE_CATEGORY: resOracle.roleCategory,
+          });
+        }
+      }
+      input.roleCatalog = verifiedCatalog;
+    }
+
+    const plan = buildRemediationPlan(input);
+    if (input.verifyWithOracle === true && plan.proposedRoles?.length > 0) {
+      const conflicts = [];
+      for (const pr of plan.proposedRoles) {
+        const chk = await checkRoleCodeConflictInOracle({ roleCode: pr.newRoleCode, roleName: pr.newRoleName });
+        if (chk.conflict) conflicts.push(pr.newRoleCode);
+      }
+      if (conflicts.length > 0) {
+        input.existingRoleCodes = [...new Set([...(input.existingRoleCodes || []), ...conflicts])];
+      }
+    }
+
+    const finalPlan = input.existingRoleCodes?.length
+      ? buildRemediationPlan({ ...input, autoResolveConflicts: Boolean(input.autoResolveConflicts), planId: plan.planId })
+      : plan;
+    hierarchyPlans.set(finalPlan.planId, { plan: finalPlan, input, approvedAt: null });
+    return res.status(200).json(finalPlan);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/remediation/hierarchy/plan/:planId', (req, res) => {
+  const record = hierarchyPlans.get(req.params.planId);
+  if (!record) return res.status(404).json({ error: 'Hierarchy plan not found.' });
+  return res.json({ ...record.plan, approvedAt: record.approvedAt });
+});
+
+app.post('/api/remediation/hierarchy/plan/:planId/approve', express.json(), (req, res) => {
+  const record = hierarchyPlans.get(req.params.planId);
+  if (!record) return res.status(404).json({ error: 'Hierarchy plan not found.' });
+  if (req.body?.approved !== true) return res.status(400).json({ error: 'Explicit approval is required.' });
+  const updatedInput = {
+    ...record.input,
+    planId: record.plan.planId,
+    approvedAssignedRoleCodes: req.body.approvedAssignedRoleCodes?.length ? req.body.approvedAssignedRoleCodes : (record.input.approvedAssignedRoleCodes || record.plan.assignedRoleCodes || []),
+    approvedEmployeeLogins: req.body.approvedEmployeeLogins?.length ? req.body.approvedEmployeeLogins : (record.input.approvedEmployeeLogins || []),
+    proposedRoleEdits: req.body.proposedRoleEdits || record.input.proposedRoleEdits || {},
+    existingRoleCodes: req.body.existingRoleCodes || record.input.existingRoleCodes || [],
+    allowAbstractRoles: req.body.allowAbstractRoles !== undefined ? Boolean(req.body.allowAbstractRoles) : Boolean(record.input.allowAbstractRoles || record.plan.allowAbstractRoles),
+    allowAggregatePrivilegeRemoval: req.body.allowAggregatePrivilegeRemoval !== undefined ? Boolean(req.body.allowAggregatePrivilegeRemoval) : Boolean(record.input.allowAggregatePrivilegeRemoval),
+    addAlternativePrivilege: req.body.addAlternativePrivilege !== undefined ? Boolean(req.body.addAlternativePrivilege) : (record.input.addAlternativePrivilege !== undefined ? Boolean(record.input.addAlternativePrivilege) : true),
+    approvedAggregatePrivileges: req.body.approvedAggregatePrivileges || record.input.approvedAggregatePrivileges || [],
+    aggregatePrivilegeImpacts: req.body.aggregatePrivilegeImpacts || record.input.aggregatePrivilegeImpacts || {},
+    aggregateApprovalBindings: Array.isArray(req.body.aggregateApprovalBindings) ? req.body.aggregateApprovalBindings : (record.input.aggregateApprovalBindings || []),
+    scopeMode: 'IMMEDIATE_PARENTS',
+    isolateUnsupportedBranches: true,
+  };
+  const plan = buildRemediationPlan(updatedInput);
+  if (plan.status !== 'READY') return res.status(422).json({ ...plan, error: 'Plan cannot be approved until all validation and manual-review blockers are resolved.' });
+  record.input = updatedInput;
+  record.plan = plan;
+  record.approvedAt = new Date().toISOString();
+  record.approvedBy = String(req.body.approvedBy || 'operator');
+  record.approvedRoleCodes = [...plan.approvedAssignedRoleCodes];
+  record.approvedEmployeeLogins = [...plan.approvedEmployeeLogins];
+  hierarchyPlans.set(plan.planId, record);
+  return res.json({ ...plan, approvedAt: record.approvedAt, approvedBy: record.approvedBy });
+});
+
+app.post('/api/remediation/hierarchy/plan/:planId/execute', express.json(), async (req, res) => {
+  const record = hierarchyPlans.get(req.params.planId);
+  if (!record) return res.status(404).json({ error: 'Hierarchy plan not found.' });
+  if (!record.approvedAt) return res.status(409).json({ error: 'Approve the complete hierarchy plan before execution.' });
+  const writeGate = checkLiveOracleWriteAllowed();
+  if (!writeGate.allowed) {
+    return res.status(writeGate.status).json({ error: writeGate.error });
+  }
+  const podUrl = req.body?.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
+  const username = req.body?.username || process.env.ORACLE_USERNAME;
+  const password = req.body?.password || process.env.ORACLE_PASSWORD;
+  const headless = req.body?.headless !== undefined ? Boolean(req.body.headless) : process.env.ORACLE_PUPPETEER_HEADLESS !== 'false';
+  if (!podUrl || !username || !password) {
+    return res.status(400).json({ error: 'Oracle credentials not configured in backend .env.' });
+  }
+  const jobId = `rpa_plan_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  executeValidatedHierarchyPlan({
+    jobId, podUrl, username, password,
+    plan: record.plan,
+    headless,
+    approved: true,
+    requireLiveHierarchyCheck: req.body?.requireLiveHierarchyCheck !== false,
+  }).catch(err => {
+    console.error(`[Oracle Hierarchy Plan RPA] Background error on ${jobId}:`, err.message);
+  });
+  return res.json({
+    success: true,
+    jobId,
+    planId: record.plan.planId,
+    message: `Validated bottom-up hierarchy remediation initiated (${record.plan.proposedRoles.length} roles).`,
+  });
+});
+
 app.post('/api/remediation/oracle-hierarchy-remediate', express.json(), async (req, res) => {
   try {
+    const writeGate = checkLiveOracleWriteAllowed();
+    if (!writeGate.allowed) {
+      return res.status(writeGate.status).json({ error: writeGate.error });
+    }
     const podUrl = req.body.podUrl || process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
     const username = req.body.username || process.env.ORACLE_USERNAME;
     const password = req.body.password || process.env.ORACLE_PASSWORD;
@@ -1503,12 +2517,19 @@ app.post('/api/remediation/oracle-hierarchy-remediate', express.json(), async (r
       : process.env.ORACLE_PUPPETEER_HEADLESS !== 'false';
 
     const {
+      planId,
+      plan: approvedPlanBody,
+      approved,
+      allowAbstractRoles = false,
+      allowAggregatePrivilegeRemoval = false,
+      approvedAggregatePrivileges = [],
       targetUsername,
       targetRoleName,
+      targetRoleCode,
       customRoleName,
       customRoleCode,
       costlyPrivileges = []
-    } = req.body;
+    } = req.body || {};
 
     if (!podUrl || !username || !password) {
       return res.status(400).json({
@@ -1516,9 +2537,58 @@ app.post('/api/remediation/oracle-hierarchy-remediate', express.json(), async (r
       });
     }
 
-    if (!targetUsername || !targetRoleName) {
+    const effectiveAllowAbstract = Boolean(
+      allowAbstractRoles ||
+      approvedPlanBody?.allowAbstractRoles ||
+      approvedPlanBody?.input?.allowAbstractRoles
+    );
+
+    // Aggregate privilege removal ALWAYS requires explicit opt-in bound to approved impact — never default true!
+    const effectiveAllowAggregate = Boolean(allowAggregatePrivilegeRemoval === true);
+
+    let planToExecute = approvedPlanBody;
+    if (planToExecute && approved === true) {
+      if (planToExecute.status !== 'READY' && (planToExecute.input || planToExecute.selectedPaths)) {
+        planToExecute = rebuildApprovedPlan(planToExecute, {
+          effectiveAllowAbstract,
+          effectiveAllowAggregate,
+          approvedAggregatePrivileges,
+          aggregateApprovalBindings,
+        });
+      }
+    }
+
+    if (planToExecute && approved === true && planToExecute.status === 'READY') {
+      return launchValidatedPlanJob(res, { reqBody: req.body, plan: planToExecute, headless, jobPrefix: 'rpa_hier' });
+    }
+
+    if (planToExecute && approved === true && planToExecute.status !== 'READY') {
+      return res.status(422).json({
+        error: (planToExecute.validationErrors || []).join(' | ') || `Plan ended in ${planToExecute.status}.`,
+        plan: planToExecute,
+        manualReview: planToExecute.manualReview || [],
+        unsupportedBranches: planToExecute.unsupportedBranches || [],
+      });
+    }
+
+    if (planId) {
+      const record = hierarchyPlans.get(planId);
+      if (!record) return res.status(404).json({ error: 'Hierarchy plan not found.' });
+      if (!record.approvedAt || record.plan.status !== 'READY') {
+        return res.status(409).json({ error: 'Approve the validated READY hierarchy plan before execution.' });
+      }
+      return launchValidatedPlanJob(res, {
+        reqBody: req.body,
+        plan: record.plan,
+        headless,
+        jobPrefix: 'rpa_hier',
+        successMessage: `Validated hierarchy remediation initiated (${record.plan.proposedRoles.length} role(s)).`,
+      });
+    }
+
+    if (!targetUsername || !targetRoleName || !targetRoleCode) {
       return res.status(400).json({
-        error: 'targetUsername and targetRoleName are required.'
+        error: 'targetUsername, targetRoleName, and exact original targetRoleCode are required.'
       });
     }
 
@@ -1528,16 +2598,27 @@ app.post('/api/remediation/oracle-hierarchy-remediate', express.json(), async (r
       });
     }
 
+    if (!planId && req.body.approved !== true) {
+      return res.status(409).json({
+        error: 'Explicit approval (approved: true) is required before executing live Oracle hierarchy remediation.'
+      });
+    }
+
     const jobId = `rpa_hier_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
 
-    // Launch hierarchy remediation as a background job
+    // Launch unified hierarchy remediation as a background job
     executeHierarchyRemediation({
       jobId, podUrl, username, password,
       targetUsername,
       targetRoleName,
+      targetRoleCode,
       customRoleName,
       customRoleCode,
       costlyPrivileges,
+      hierarchyRows: Array.isArray(req.body.hierarchyRows) ? req.body.hierarchyRows : [],
+      roleCatalog: Array.isArray(req.body.roleCatalog) ? req.body.roleCatalog : [],
+      allowAbstractRoles: Boolean(req.body.allowAbstractRoles),
+      approved: true,
       headless
     }).catch(err => {
       console.error(`[Oracle Hierarchy RPA] Background error on ${jobId}:`, err.message);
@@ -1550,6 +2631,7 @@ app.post('/api/remediation/oracle-hierarchy-remediate', express.json(), async (r
       target: {
         user: targetUsername,
         role: targetRoleName,
+        roleCode: targetRoleCode,
         privilegesCount: costlyPrivileges.length,
         privileges: costlyPrivileges.map(p => p.privilegeName)
       }
@@ -1566,8 +2648,10 @@ const { fetchUserAuditHistory, getUserFullRoleAudit, syncLiveOracleAudit, genera
 app.get('/api/user-audit/config', (_req, res) => {
   const host = process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
   const username = process.env.ORACLE_USERNAME;
+  const configured = Boolean(host && username && process.env.ORACLE_PASSWORD);
   return res.json({
-    configured: Boolean(host && username && process.env.ORACLE_PASSWORD),
+    configured,
+    connectionStatus: configured ? 'CONFIGURED_UNVERIFIED' : 'NOT_CONFIGURED',
     host: host ? host.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : null,
     username: username || null,
   });
@@ -1638,6 +2722,18 @@ const { detectFunctionalConflicts, loadSodRules } = require('./services/sodConfl
 const { stripPrivilegeFromOracleRole, revokeRoleFromOracleUser } = require('./services/oracleSodRemediation');
 
 const sodJobs = new Map();
+
+app.get('/api/sod/config', (_req, res) => {
+  const host = process.env.ORACLE_HOST || process.env.ORACLE_POD_URL;
+  const username = process.env.ORACLE_USERNAME;
+  const configured = Boolean(host && username && process.env.ORACLE_PASSWORD);
+  return res.json({
+    configured,
+    connectionStatus: configured ? 'CONFIGURED_UNVERIFIED' : 'NOT_CONFIGURED',
+    host: host ? host.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : null,
+    username: username || null,
+  });
+});
 
 app.get('/api/sod/rules', (_req, res) => {
   return res.json(loadSodRules());
@@ -1782,29 +2878,42 @@ app.post('/api/sod/remediate', express.json(), async (req, res) => {
 /* ── ORACLE CREDENTIALS ENDPOINTS ───────────────────────────────────────────── */
 const ORACLE_CREDS_KEY = 'config/oracle_credentials.json';
 
-// GET — load saved credentials
+// GET — load saved credentials metadata (NEVER returns plaintext Oracle password!)
 app.get('/api/settings/oracle-credentials', async (req, res) => {
   try {
     const buf = await s3ToBuffer(ORACLE_CREDS_KEY);
     const data = JSON.parse(buf.toString('utf-8'));
-    return res.json(data);
+    return res.json({
+      configured: Boolean(data?.host && data?.username && data?.password),
+      host: data?.host || '',
+      username: data?.username || '',
+      hasPassword: Boolean(data?.password),
+    });
   } catch (e) {
     if (e.name === 'NoSuchKey' || e.$metadata?.httpStatusCode === 404) {
-      return res.json({ configured: false });
+      return res.json({ configured: false, hasPassword: false });
     }
     console.error('Error fetching Oracle credentials:', e.message);
-    return res.json({ configured: false });
+    return res.json({ configured: false, hasPassword: false });
   }
 });
 
-// POST — save credentials to S3
+// POST — save credentials to S3 (keeps existing password server-side if omitted on update)
 app.post('/api/settings/oracle-credentials', async (req, res) => {
   try {
     const { host, username, password } = req.body;
-    if (!host || !username || !password) {
-      return res.status(400).json({ error: 'host, username, and password are required' });
+    if (!host || !username) {
+      return res.status(400).json({ error: 'host and username are required' });
     }
-    const payload = { host: host.trim().replace(/\/$/, ''), username: username.trim(), password };
+    let effectivePassword = String(password || '');
+    if (!effectivePassword) {
+      const existing = await loadOracleCredentials();
+      effectivePassword = String(existing?.password || '');
+    }
+    if (!effectivePassword) {
+      return res.status(400).json({ error: 'password is required' });
+    }
+    const payload = { host: host.trim().replace(/\/$/, ''), username: username.trim(), password: effectivePassword };
     await s3.send(new PutObjectCommand({
       Bucket: BUCKET,
       Key: ORACLE_CREDS_KEY,
@@ -1812,7 +2921,7 @@ app.post('/api/settings/oracle-credentials', async (req, res) => {
       ContentType: 'application/json',
     }));
     console.log('✅ Oracle credentials saved to S3');
-    return res.json({ success: true });
+    return res.json({ success: true, host: payload.host, username: payload.username, hasPassword: true });
   } catch (err) {
     console.error('Error saving Oracle credentials:', err.message);
     return res.status(500).json({ error: 'Failed to save credentials' });
@@ -1835,12 +2944,20 @@ app.delete('/api/settings/oracle-credentials', async (req, res) => {
 app.post('/api/settings/oracle-credentials/test', async (req, res) => {
   try {
     const { host, username, password } = req.body;
-    if (!host || !username || !password) {
-      return res.status(400).json({ error: 'host, username, and password are required' });
+    if (!host || !username) {
+      return res.status(400).json({ error: 'host and username are required' });
+    }
+    let effectivePassword = String(password || '');
+    if (!effectivePassword) {
+      const existing = await loadOracleCredentials();
+      effectivePassword = String(existing?.password || '');
+    }
+    if (!effectivePassword) {
+      return res.status(400).json({ error: 'password is required' });
     }
 
     const cleanHost = host.trim().replace(/\/$/, '');
-    const authHeader = 'Basic ' + Buffer.from(`${username.trim()}:${password}`).toString('base64');
+    const authHeader = 'Basic ' + Buffer.from(`${username.trim()}:${effectivePassword}`).toString('base64');
     const headers = { 'Authorization': authHeader, 'Accept': 'application/json' };
 
     // Oracle Fusion Cloud SaaS uses hcmRestApi/fscmRestApi, NOT /iam/governance (on-premise OIG)
@@ -1913,25 +3030,33 @@ async function loadOracleCredentials() {
 }
 
 /* ── SERVER START ───────────────────────────────────────────────────────────── */
-const server = app.listen(PORT, () => {
-  console.log('')
-  console.log('🚀  HCM Upload Server started')
-  console.log(`    URL:    http://localhost:${PORT}`)
-  console.log(`    Bucket: ${BUCKET}  (${process.env.AWS_REGION})`)
-  console.log(`    CORS:   ${ORIGIN}`)
-  console.log('')
-})
+if (require.main === module) {
+  const server = app.listen(PORT, HOST, () => {
+    console.log('')
+    console.log('🚀  HCM Upload Server started')
+    console.log(`    Bind:   http://${HOST}:${PORT} (${IS_PRODUCTION ? 'production' : 'development'})`)
+    console.log(`    Bucket: ${BUCKET}  (${process.env.AWS_REGION})`)
+    console.log(`    CORS:   ${CONFIGURED_ORIGINS.length > 0 ? CONFIGURED_ORIGINS.join(', ') : '(none configured)'}`)
+    console.log(`    Auth:   ${getAuthConfig().authConfigured ? 'Session login + API auth enabled' : (IS_PRODUCTION && process.env.ALLOW_UNAUTHENTICATED_API !== 'true' ? 'FAIL-CLOSED (set APP_ADMIN_PASSWORD)' : 'disabled (development)')}`)
+    console.log('')
+  })
 
-server.on('error', (err) => {
-  if (err.code === 'EADDRINUSE') {
-    console.error(`Port ${PORT} is already in use. Stop the other server or set $env:PORT='3002' before running npm run dev.`)
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use. Stop the other server or set $env:PORT='3002' before running npm run dev.`)
+      process.exitCode = 1
+      return
+    }
+
+    console.error('Server failed to start:', err)
     process.exitCode = 1
-    return
-  }
-
-  console.error('Server failed to start:', err)
-  process.exitCode = 1
-})
+  })
+}
 
 app.buildHierarchy = buildHierarchy;
+app.isNoneAlternativeValue = isNoneAlternativeValue;
+app.findExplicitFreeCatalogAlternative = findExplicitFreeCatalogAlternative;
+app.classifyAlternativePrivilege = classifyAlternativePrivilege;
+app.normalizeAiInsightResponse = normalizeAiInsightResponse;
+
 module.exports = app;
