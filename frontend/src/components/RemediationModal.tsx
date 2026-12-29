@@ -470,10 +470,15 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
         if (!immCode) continue
         if (!map.has(immCode)) map.set(immCode, { code: immCode, directUsers: new Set(), higherLevelUsers: new Set() })
         const entry = map.get(immCode)!
-        const login = String(row.EMPLOYEE_LOGIN || '').trim()
-        if (login) {
-          if (hp.length === 2) entry.directUsers.add(login)
-          else entry.higherLevelUsers.add(login)
+        const logins = Array.isArray(row.EMPLOYEE_LOGINS)
+          ? row.EMPLOYEE_LOGINS
+          : (row.EMPLOYEE_LOGIN ? [row.EMPLOYEE_LOGIN] : [])
+        for (const rawLogin of logins) {
+          const login = String(rawLogin || '').trim()
+          if (login) {
+            if (hp.length === 2) entry.directUsers.add(login)
+            else entry.higherLevelUsers.add(login)
+          }
         }
       }
     }
@@ -521,7 +526,13 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
             roleType: String(row.EFFECTIVE_ROLE_TYPE || row.ROLE_TYPE || 'UNKNOWN').trim().toUpperCase(),
           })
         }
-        if (row.EMPLOYEE_LOGIN) employees.add(String(row.EMPLOYEE_LOGIN))
+        if (Array.isArray(row.EMPLOYEE_LOGINS)) {
+          for (const login of row.EMPLOYEE_LOGINS) {
+            if (login) employees.add(String(login))
+          }
+        } else if (row.EMPLOYEE_LOGIN) {
+          employees.add(String(row.EMPLOYEE_LOGIN))
+        }
       }
     }
     const items = [...parentRoles.values()]

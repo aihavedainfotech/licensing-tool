@@ -722,11 +722,178 @@ app.delete('/api/file', async (req, res) => {
 
 /* Ã¢â€â‚¬Ã¢â€â‚¬ In-memory result cache Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ */
 const ANALYSIS_CACHE_FILE = path.join(__dirname, 'config/analysis_results_cache.json');
+const MAX_EAGER_CACHE_BYTES = Number(process.env.MAX_EAGER_CACHE_BYTES) || (40 * 1024 * 1024);
+
+function formatMemoryMb() {
+  const m = process.memoryUsage();
+  const mb = (n) => (n / 1048576).toFixed(1);
+  return `rss=${mb(m.rss)}MB heapUsed=${mb(m.heapUsed)}MB heapTotal=${mb(m.heapTotal)}MB external=${mb(m.external)}MB`;
+}
+
+function logMemoryUsage(stage) {
+  console.log(`📊 [Memory] ${stage}: ${formatMemoryMb()}`);
+}
+
+function expandCompactEmployeeTuple(entry) {
+  if (Array.isArray(entry)) {
+    const login = String(entry[0] || '');
+    const status = entry[1] === 0 ? 'inactive' : 'active';
+    return {
+      id: login,
+      name: login,
+      email: `${login.toLowerCase()}@corp.com`,
+      department: '',
+      status,
+      avatar: login.slice(0, 2).toUpperCase(),
+    };
+  }
+  return entry;
+}
+
+function compactHierarchyRowsList(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const edgeMap = new Map();
+  for (const h of rows) {
+    if (!h) continue;
+    const key = `${h.ROLE_CODE || ''}|${h.ASSIGNED_ROLE_CODE || ''}|${h.HIERARCHY_PATH || ''}|${h.RELATIONSHIP_TYPE || ''}|${h.CYCLE_DETECTED || false}`;
+    let edge = edgeMap.get(key);
+    if (!edge) {
+      const { EMPLOYEE_LOGIN, EMPLOYEE_LOGINS, ...rest } = h;
+      edge = { ...rest, _logins: new Set() };
+      edgeMap.set(key, edge);
+    }
+    if (Array.isArray(h.EMPLOYEE_LOGINS)) {
+      for (const l of h.EMPLOYEE_LOGINS) if (l) edge._logins.add(l);
+    } else if (h.EMPLOYEE_LOGIN) {
+      edge._logins.add(h.EMPLOYEE_LOGIN);
+    }
+  }
+  const out = [];
+  for (const edge of edgeMap.values()) {
+    const logins = [...edge._logins];
+    delete edge._logins;
+    if (logins.length > 0) edge.EMPLOYEE_LOGINS = logins;
+    out.push(edge);
+  }
+  return out;
+}
+
+function compactAnalysisResultInPlace(data) {
+  if (!data || !Array.isArray(data.services)) return data;
+  for (const svc of data.services) {
+    for (const priv of svc.privileges || []) {
+      for (const role of priv.roles || []) {
+        if (Array.isArray(role.employees) && role.employees.length > 0 && !Array.isArray(role.employees[0])) {
+          role.employees = role.employees.map(e => [e.id, e.status === 'inactive' ? 0 : 1]);
+        }
+        if (Array.isArray(role.hierarchyRows) && role.hierarchyRows.length > 0) {
+          role.hierarchyRows = compactHierarchyRowsList(role.hierarchyRows);
+        }
+      }
+    }
+  }
+  data._compact = true;
+  return data;
+}
+
+function writeChunkWithBackpressure(writable, chunk) {
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      writable.removeListener('drain', onDrain);
+      reject(err);
+    };
+    const onDrain = () => {
+      writable.removeListener('error', onError);
+      resolve();
+    };
+    try {
+      const ok = writable.write(chunk);
+      if (ok) resolve();
+      else {
+        writable.once('drain', onDrain);
+        writable.once('error', onError);
+      }
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function streamAnalysisResultJson(result, writable, { expandEmployees = false } = {}) {
+  const services = Array.isArray(result?.services) ? result.services : [];
+  const header = `{"processedAt":${JSON.stringify(result?.processedAt || new Date().toISOString())},"totalLicences":${JSON.stringify(result?.totalLicences || 0)}${expandEmployees ? '' : ',"_compact":true'},"services":[`;
+  await writeChunkWithBackpressure(writable, header);
+
+  for (let si = 0; si < services.length; si++) {
+    const svc = services[si];
+    const { privileges = [], ...svcMeta } = svc;
+    const svcPrefix = `${si > 0 ? ',' : ''}${JSON.stringify(svcMeta).slice(0, -1)},"privileges":[`;
+    await writeChunkWithBackpressure(writable, svcPrefix);
+
+    for (let pi = 0; pi < privileges.length; pi++) {
+      const priv = privileges[pi];
+      const { roles = [], ...privMeta } = priv;
+      const privPrefix = `${pi > 0 ? ',' : ''}${JSON.stringify(privMeta).slice(0, -1)},"roles":[`;
+      await writeChunkWithBackpressure(writable, privPrefix);
+
+      for (let ri = 0; ri < roles.length; ri++) {
+        const role = roles[ri];
+        const { employees = [], ...roleMeta } = role;
+        const rolePrefix = `${ri > 0 ? ',' : ''}${JSON.stringify(roleMeta).slice(0, -1)},"employees":[`;
+        await writeChunkWithBackpressure(writable, rolePrefix);
+
+        const BATCH = 250;
+        for (let ei = 0; ei < employees.length; ei += BATCH) {
+          const end = Math.min(employees.length, ei + BATCH);
+          const parts = new Array(end - ei);
+          for (let j = ei; j < end; j++) {
+            const emp = expandEmployees ? expandCompactEmployeeTuple(employees[j]) : employees[j];
+            parts[j - ei] = JSON.stringify(emp);
+          }
+          await writeChunkWithBackpressure(writable, `${ei > 0 ? ',' : ''}${parts.join(',')}`);
+        }
+        await writeChunkWithBackpressure(writable, ']}');
+      }
+      await writeChunkWithBackpressure(writable, ']}');
+    }
+    await writeChunkWithBackpressure(writable, ']}');
+  }
+
+  await writeChunkWithBackpressure(writable, ']}');
+}
+
+async function persistAnalysisCacheStreaming(result) {
+  const tmpFile = `${ANALYSIS_CACHE_FILE}.tmp`;
+  const ws = fs.createWriteStream(tmpFile, { encoding: 'utf8' });
+  const finished = new Promise((resolve, reject) => {
+    ws.once('finish', resolve);
+    ws.once('error', reject);
+  });
+  try {
+    await streamAnalysisResultJson(result, ws, { expandEmployees: false });
+    ws.end();
+    await finished;
+    await fs.promises.rename(tmpFile, ANALYSIS_CACHE_FILE);
+    const st = await fs.promises.stat(ANALYSIS_CACHE_FILE);
+    console.log(`💾 Persisted compact analysis cache (${(st.size / 1048576).toFixed(2)} MB). ${formatMemoryMb()}`);
+  } catch (err) {
+    ws.destroy();
+    fs.promises.unlink(tmpFile).catch(() => {});
+    console.warn('Could not persist analysis_results_cache.json in background:', err.message);
+  }
+}
+
 let cachedResult = null;
 try {
   if (fs.existsSync(ANALYSIS_CACHE_FILE)) {
-    cachedResult = JSON.parse(fs.readFileSync(ANALYSIS_CACHE_FILE, 'utf8'));
-    console.log(`✅ Loaded cached analysis result from disk: ${cachedResult.services?.length || 0} services, ${cachedResult.totalLicences || 0} licences`);
+    const cacheSize = fs.statSync(ANALYSIS_CACHE_FILE).size;
+    if (cacheSize > MAX_EAGER_CACHE_BYTES) {
+      console.warn(`⚠️ Skipping eager load of oversized analysis_results_cache.json (${(cacheSize / 1048576).toFixed(1)} MB > ${(MAX_EAGER_CACHE_BYTES / 1048576).toFixed(0)} MB limit) to protect memory. Re-run analysis to regenerate the compact cache.`);
+    } else {
+      const loaded = JSON.parse(fs.readFileSync(ANALYSIS_CACHE_FILE, 'utf8'));
+      cachedResult = loaded && loaded._compact ? loaded : compactAnalysisResultInPlace(loaded);
+      console.log(`✅ Loaded cached analysis result from disk (${(cacheSize / 1048576).toFixed(2)} MB): ${cachedResult.services?.length || 0} services, ${cachedResult.totalLicences || 0} licences. ${formatMemoryMb()}`);
+    }
   }
 } catch (e) {
   console.warn('Could not load analysis_results_cache.json:', e.message);
@@ -877,15 +1044,18 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
       roleMap.get(roleKey).add(user)
 
       const metaKey = `${svc}|${priv}|${roleKey}`
-      const existingMeta = roleMetaMap.get(metaKey) || {
-        name: role || roleCode || '(No Role)',
-        roleCode,
-        roleId,
-        roleType: roleType !== 'UNKNOWN' ? roleType : '',
-        roleCategory,
-        relationshipTypes: new Set(),
-        hierarchyRows: [],
-        rowDedup: new Set(),
+      let existingMeta = roleMetaMap.get(metaKey)
+      if (!existingMeta) {
+        existingMeta = {
+          name: role || roleCode || '(No Role)',
+          roleCode,
+          roleId,
+          roleType: roleType !== 'UNKNOWN' ? roleType : '',
+          roleCategory,
+          relationshipTypes: new Set(),
+          hierarchyEdgeMap: new Map(),
+        }
+        roleMetaMap.set(metaKey, existingMeta)
       }
       if (!existingMeta.roleCode && roleCode) existingMeta.roleCode = roleCode
       if (!existingMeta.roleId && roleId) existingMeta.roleId = roleId
@@ -894,34 +1064,37 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
       if (relationshipType) existingMeta.relationshipTypes.add(relationshipType)
 
       if (roleCode) {
-        const hRow = {
-          PRIVILEGE_CODE: priv,
-          PRIVILEGE_NAME: privName,
-          ROLE_ID: roleId,
-          ROLE_CODE: roleCode,
-          ROLE_NAME: role || roleCode,
-          ROLE_TYPE: roleType || 'UNKNOWN',
-          ROLE_CATEGORY: roleCategory,
-          RELATIONSHIP_TYPE: relationshipType || (hierarchyPath && String(hierarchyPath).includes('>') ? 'INHERITED' : 'DIRECT'),
-          ASSIGNED_ROLE_ID: assignedRoleId,
-          ASSIGNED_ROLE_CODE: assignedRoleCode || roleCode,
-          ASSIGNED_ROLE_NAME: assignedRoleName || role || roleCode,
-          EFFECTIVE_ROLE_TYPE: effectiveRoleType || roleType || 'UNKNOWN',
-          HIERARCHY_PATH: hierarchyPath || roleCode,
-          CYCLE_DETECTED: cycleDetected,
-          EMPLOYEE_LOGIN: user,
+        const relType = relationshipType || (hierarchyPath && String(hierarchyPath).includes('>') ? 'INHERITED' : 'DIRECT')
+        const effAssignedCode = assignedRoleCode || roleCode
+        const effPath = hierarchyPath || roleCode
+        const edgeKey = `${roleCode}|${effAssignedCode}|${effPath}|${relType}|${cycleDetected}`
+        let edge = existingMeta.hierarchyEdgeMap.get(edgeKey)
+        if (!edge) {
+          edge = {
+            PRIVILEGE_CODE: priv,
+            PRIVILEGE_NAME: privName,
+            ROLE_ID: roleId,
+            ROLE_CODE: roleCode,
+            ROLE_NAME: role || roleCode,
+            ROLE_TYPE: roleType || 'UNKNOWN',
+            ROLE_CATEGORY: roleCategory,
+            RELATIONSHIP_TYPE: relType,
+            ASSIGNED_ROLE_ID: assignedRoleId,
+            ASSIGNED_ROLE_CODE: effAssignedCode,
+            ASSIGNED_ROLE_NAME: assignedRoleName || role || roleCode,
+            EFFECTIVE_ROLE_TYPE: effectiveRoleType || roleType || 'UNKNOWN',
+            HIERARCHY_PATH: effPath,
+            CYCLE_DETECTED: cycleDetected,
+            _logins: new Set(),
+          }
+          existingMeta.hierarchyEdgeMap.set(edgeKey, edge)
         }
-        const hKey = `${hRow.ROLE_CODE}|${hRow.ASSIGNED_ROLE_CODE}|${hRow.HIERARCHY_PATH}|${hRow.EMPLOYEE_LOGIN}`
-        if (!existingMeta.rowDedup.has(hKey)) {
-          existingMeta.rowDedup.add(hKey)
-          existingMeta.hierarchyRows.push(hRow)
-        }
+        edge._logins.add(user)
       }
-      roleMetaMap.set(metaKey, existingMeta)
     }
   }
 
-  function finalize() {
+  function finalize({ compact = false } = {}) {
     // Also preserve SKUs from original rows for fallback mapping
     const svcToSku = new Map()
     for (const [svcRaw, sku] of uniqueSvcSkuPairs) {
@@ -946,27 +1119,46 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
       for (const [privName, roleMap] of privMap) {
         const roles = []
         for (const [roleKey, userSet] of roleMap) {
-          const meta = roleMetaMap.get(`${svcName}|${privName}|${roleKey}`) || {}
+          const metaKey = `${svcName}|${privName}|${roleKey}`
+          const meta = roleMetaMap.get(metaKey) || {}
+          roleMetaMap.delete(metaKey)
           const roleName = meta.name || roleKey || '(No Role)'
           const roleCode = meta.roleCode || ''
-          const employees = [...userSet].map((login) => {
-            let status = 'active';
-            const normalizedRole = roleName.trim().toLowerCase().replace(/_/g, ' ');
-            const key = `${login.toLowerCase()}|${normalizedRole}`;
-            if (activeStatusMap.has(key)) {
-              status = activeStatusMap.get(key) ? 'active' : 'inactive';
+          const normalizedRole = roleName.trim().toLowerCase().replace(/_/g, ' ')
+          const employees = new Array(userSet.size)
+          let ei = 0
+          for (const login of userSet) {
+            let isActive = true
+            if (activeStatusMap.size > 0) {
+              const key = `${login.toLowerCase()}|${normalizedRole}`
+              if (activeStatusMap.has(key)) isActive = activeStatusMap.get(key)
             }
-            return {
-              id: login,
-              name: login,
-              email: `${login.toLowerCase()}@corp.com`,
-              department: '',
-              status,
-              avatar: login.slice(0, 2).toUpperCase(),
-            };
-          })
+            if (compact) {
+              employees[ei++] = [login, isActive ? 1 : 0]
+            } else {
+              employees[ei++] = {
+                id: login,
+                name: login,
+                email: `${login.toLowerCase()}@corp.com`,
+                department: '',
+                status: isActive ? 'active' : 'inactive',
+                avatar: login.slice(0, 2).toUpperCase(),
+              }
+            }
+          }
+          userSet.clear()
           const relTypes = meta.relationshipTypes ? [...meta.relationshipTypes] : []
           const relationshipType = relTypes.length > 1 ? 'BOTH' : (relTypes[0] || '')
+          const hierarchyRows = []
+          if (meta.hierarchyEdgeMap) {
+            for (const edge of meta.hierarchyEdgeMap.values()) {
+              const logins = [...edge._logins]
+              delete edge._logins
+              if (logins.length > 0) edge.EMPLOYEE_LOGINS = logins
+              hierarchyRows.push(edge)
+            }
+            meta.hierarchyEdgeMap.clear()
+          }
           roles.push({
             id: `${svcName}|${privName}|${roleKey}`,
             name: roleName,
@@ -979,7 +1171,7 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
             roleType: meta.roleType || '',
             roleCategory: meta.roleCategory || '',
             relationshipType,
-            hierarchyRows: meta.hierarchyRows || [],
+            hierarchyRows,
             employeeCount: employees.length,
             licenseUsed: employees.length,
             licenseTotal: employees.length,
@@ -989,7 +1181,7 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
 
         const privUserSet = new Set()
         for (const r of roles) {
-          for (const emp of r.employees) privUserSet.add(emp.id)
+          for (const emp of r.employees) privUserSet.add(Array.isArray(emp) ? emp[0] : emp.id)
         }
         const totalUsersForPriv = privUserSet.size
         privileges.push({
@@ -1089,10 +1281,14 @@ function createHierarchyBuilder(costConfig, costData = [], subscribedData = new 
     }
 
     services.sort((a, b) => b.licenseCount - a.licenseCount)
+    svcMap.clear()
+    roleMetaMap.clear()
+    svcUserMap.clear()
 
     return {
       processedAt: new Date().toISOString(),
       totalLicences: services.reduce((a, s) => a + s.licenseCount, 0),
+      ...(compact ? { _compact: true } : {}),
       services,
     }
   }
@@ -1125,34 +1321,28 @@ app.post('/api/process', async (req, res) => {
     }
 
     console.log(`🚀 [Analysis Engine] Starting analysis for main sheet: ${s3Key}`);
+    logMemoryUsage('process:start');
 
-    // ⚡ 1. Parallel Fetch: Fetch all buffers and configs concurrently in ONE parallel round-trip
-    const [costSheetData, privilegesConfig, summaryBuf, statusBuf, mainBuf] = await Promise.all([
+    // Fetch small config metadata concurrently; load uploaded workbooks one at a time
+    // so peak memory stays bounded to a single document buffer on 512 MB instances.
+    const [costSheetData, privilegesConfig] = await Promise.all([
       getCostSheetData(),
       getPrivilegesConfig(),
-      summaryS3Key ? getBuffer(summaryS3Key).catch(e => { console.warn('Could not load summary sheet:', e.message); return null; }) : Promise.resolve(null),
-      statusS3Key ? getBuffer(statusS3Key).catch(e => { console.warn('Could not load status sheet:', e.message); return null; }) : Promise.resolve(null),
-      getBuffer(s3Key),
     ]);
 
-    const fetchDuration = Date.now() - startTime;
-    console.log(`⏱️ [Analysis Engine] Document retrieval completed in ${fetchDuration}ms`);
-
-    // ⚡ 2. Fast Processing: Summary Sheet (SAAS Service Usage Metrics Report)
+    // ⚡ 1. Summary Sheet (SAAS Service Usage Metrics Report)
     const subscribedSkuMap = new Map();
     const subscribedNameMap = new Map();
     const subscribedEntries = [];
-    if (summaryBuf) {
+    if (summaryS3Key) {
+      let summaryBuf = null;
       try {
-        const summaryWb = XLSX.read(summaryBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
-        const summarySheetName = summaryWb.SheetNames.includes('Sheet1') ? 'Sheet1' : summaryWb.SheetNames[0];
-        const summaryRows = XLSX.utils.sheet_to_json(summaryWb.Sheets[summarySheetName], { header: 1 });
-
-        for (const row of summaryRows) {
+        summaryBuf = await getBuffer(summaryS3Key);
+        const handleSummaryArrayRow = (row) => {
           if (Array.isArray(row) && row.length >= 7) {
-            let partNumber = typeof row[1] === 'string' ? row[1].replace(/^>\s*/, '').trim() : '';
-            let serviceName = typeof row[2] === 'string' ? row[2].trim() : '';
-            let subscribedQty = parseInt(row[6], 10);
+            const partNumber = typeof row[1] === 'string' ? row[1].replace(/^>\s*/, '').trim() : '';
+            const serviceName = typeof row[2] === 'string' ? row[2].trim() : '';
+            const subscribedQty = parseInt(row[6], 10);
             if (!isNaN(subscribedQty) && serviceName) {
               if (partNumber) subscribedSkuMap.set(partNumber, subscribedQty);
               const clean = serviceName.toLowerCase().replace(/[\-_]/g, ' ').replace(/\s+/g, ' ');
@@ -1160,36 +1350,59 @@ app.post('/api/process', async (req, res) => {
               subscribedEntries.push({ partNumber, serviceName, qty: subscribedQty });
             }
           }
+        };
+        if (isXlsxZipBuffer(summaryBuf)) {
+          await streamXlsxRows(summaryBuf, handleSummaryArrayRow, { asArray: true, includeHeaderRow: true });
+        } else {
+          const summaryWb = XLSX.read(summaryBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
+          const summarySheetName = summaryWb.SheetNames.includes('Sheet1') ? 'Sheet1' : summaryWb.SheetNames[0];
+          const summaryRows = XLSX.utils.sheet_to_json(summaryWb.Sheets[summarySheetName], { header: 1 });
+          for (const row of summaryRows) handleSummaryArrayRow(row);
         }
         console.log(`✅ Extracted ${subscribedEntries.length} subscribed services from Summary Sheet`);
       } catch (err) {
         console.warn(`⚠️ Error processing Summary Sheet:`, err.message);
+      } finally {
+        summaryBuf = null;
       }
     }
 
-    // ⚡ 3. Fast Processing: User Active Status Sheet
+    // ⚡ 2. User Active Status Sheet
     const activeStatusMap = new Map();
-    if (statusBuf) {
+    if (statusS3Key) {
+      let statusBuf = null;
       try {
-        const statusWb = XLSX.read(statusBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
-        const statusSheetName = statusWb.SheetNames.includes('Sheet1') ? 'Sheet1' : statusWb.SheetNames[0];
-        const statusRows = XLSX.utils.sheet_to_json(statusWb.Sheets[statusSheetName], { defval: '' });
-
-        for (const row of statusRows) {
-          if (row['User Name']) {
-            const normalizedRole = (row['Role Name'] || '').trim().toLowerCase().replace(/_/g, ' ');
-            const key = `${row['User Name'].toLowerCase()}|${normalizedRole}`;
-            const isActive = row['User Suspended'] === 'No';
-            activeStatusMap.set(key, isActive);
+        statusBuf = await getBuffer(statusS3Key);
+        const handleStatusRow = (row) => {
+          if (row && row['User Name']) {
+            const normalizedRole = String(row['Role Name'] || '').trim().toLowerCase().replace(/_/g, ' ');
+            const key = `${String(row['User Name']).toLowerCase()}|${normalizedRole}`;
+            activeStatusMap.set(key, row['User Suspended'] === 'No');
           }
+        };
+        if (isXlsxZipBuffer(statusBuf)) {
+          await streamXlsxRows(statusBuf, handleStatusRow, { reuseRowObject: true });
+        } else {
+          const statusWb = XLSX.read(statusBuf, { type: 'buffer', dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellDates: false });
+          const statusSheetName = statusWb.SheetNames.includes('Sheet1') ? 'Sheet1' : statusWb.SheetNames[0];
+          const statusRows = XLSX.utils.sheet_to_json(statusWb.Sheets[statusSheetName], { defval: '' });
+          for (const row of statusRows) handleStatusRow(row);
         }
         console.log(`✅ Extracted ${activeStatusMap.size} statuses from User Status Sheet`);
       } catch (err) {
         console.warn(`⚠️ Error processing User Status Sheet:`, err.message);
+      } finally {
+        statusBuf = null;
       }
     }
+    logMemoryUsage('process:after-summary-status');
 
-    // ⚡ 4 & 5. Streaming Processing: Users & Roles Document -> Build Hierarchy
+    // ⚡ 3. Main Users & Roles Document -> Streaming Build (release buffer immediately after parse)
+    let mainBuf = await getBuffer(s3Key);
+    const fetchDuration = Date.now() - startTime;
+    console.log(`⏱️ [Analysis Engine] Document retrieval completed in ${fetchDuration}ms (${(mainBuf.length / 1048576).toFixed(2)} MB)`);
+    logMemoryUsage('process:after-main-fetch');
+
     const hierarchyStartTime = Date.now();
     const builder = createHierarchyBuilder(
       privilegesConfig,
@@ -1201,7 +1414,7 @@ app.post('/api/process', async (req, res) => {
     if (isXlsxZipBuffer(mainBuf)) {
       console.log(`⚙️  Streaming Users & Roles workbook (zero-DOM multi-sheet mode)...`);
       const parseStartTime = Date.now();
-      const stats = await streamXlsxRows(mainBuf, (row) => builder.addRow(row));
+      const stats = await streamXlsxRows(mainBuf, (row) => builder.addRow(row), { reuseRowObject: true });
       const sheetSummary = stats.sheets.map(s => `${s.name}:${s.rows}`).join(', ');
       console.log(`   Streamed ${stats.totalRows} rows across ${stats.sheets.length} sheet(s) [${sheetSummary}] in ${Date.now() - parseStartTime}ms`);
     } else {
@@ -1213,8 +1426,12 @@ app.post('/api/process', async (req, res) => {
       console.log(`   Parsed ${rows.length} rows from sheet "${sheetName}" in ${Date.now() - parseStartTime}ms`);
       for (const row of rows) builder.addRow(row);
     }
+    mainBuf = null;
+    logMemoryUsage('process:after-main-stream');
 
-    cachedResult = builder.finalize();
+    // Store compact in-memory cache (19x smaller RAM/disk; expanded per-role when streamed over HTTP)
+    cachedResult = builder.finalize({ compact: true });
+    logMemoryUsage('process:after-finalize');
     console.log(`â±ï¸ [Analysis Engine] Hierarchy built in ${Date.now() - hierarchyStartTime}ms`);
     const totalDuration = Date.now() - startTime;
     console.log(`✅  [Analysis Engine] Completed in ${totalDuration}ms: ${cachedResult.services.length} services, ${cachedResult.totalLicences} licences`);
@@ -1222,19 +1439,10 @@ app.post('/api/process', async (req, res) => {
     const response = { ok: true, services: cachedResult.services.length, totalLicences: cachedResult.totalLicences, durationMs: totalDuration };
     res.json(response);
 
-    // Defer serialization as well as disk I/O so a large result cannot delay the response.
+    // Stream compact JSON directly to disk (temp file + atomic rename) — never allocates a giant contiguous string!
     const resultToPersist = cachedResult;
     setImmediate(() => {
-      let serialized;
-      try {
-        serialized = JSON.stringify(resultToPersist);
-      } catch (err) {
-        console.warn('Could not serialize analysis_results_cache.json:', err.message);
-        return;
-      }
-      fs.writeFile(ANALYSIS_CACHE_FILE, serialized, (err) => {
-        if (err) console.warn('Could not persist analysis_results_cache.json in background:', err.message);
-      });
+      persistAnalysisCacheStreaming(resultToPersist);
     });
     return;
   } catch (err) {
@@ -1245,8 +1453,18 @@ app.post('/api/process', async (req, res) => {
 
 /* âŽ¯âŽ¯ GET /api/analysis-results âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯âŽ¯ */
 app.get('/api/analysis-results', async (_req, res) => {
-  if (cachedResult) return res.json(cachedResult)
-  return res.status(404).json({ error: 'No analysis available. Please upload your XLSX usage report and click Analyse.' })
+  if (!cachedResult) {
+    return res.status(404).json({ error: 'No analysis available. Please upload your XLSX usage report and click Analyse.' })
+  }
+  try {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    await streamAnalysisResultJson(cachedResult, res, { expandEmployees: true });
+    res.end();
+  } catch (err) {
+    console.error('Error streaming analysis results:', err);
+    if (!res.headersSent) return res.status(500).json({ error: err.message });
+    res.destroy(err);
+  }
 })
 
 /* ── AI Insight Helpers (Recommendation separated from Verification) ───────── */
