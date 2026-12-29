@@ -309,9 +309,23 @@ async function captureProof(page, proofsDir, jobId, label) {
   return `/proofs/${name}`;
 }
 
+// ─── Cloud Headless Detection (Render / RPA_FORCE_HEADLESS) ──────────────────
+function isCloudHeadlessForced() {
+  const renderVal = String(process.env.RENDER || '').trim().toLowerCase();
+  const forceVal = String(process.env.RPA_FORCE_HEADLESS || '').trim().toLowerCase();
+  const isRender = Boolean(renderVal && renderVal !== 'false' && renderVal !== '0');
+  const isForced = forceVal === 'true' || forceVal === '1' || forceVal === 'yes';
+  return isRender || isForced;
+}
+
+function resolveEffectiveHeadless(requestedHeadless = false) {
+  if (isCloudHeadlessForced()) return true;
+  return Boolean(requestedHeadless);
+}
+
 // ─── STEP 0: Launch Browser ───────────────────────────────────────────────────
-async function launchBrowser(headless) {
-  const isHeadless = Boolean(headless);
+async function launchBrowser(headless, _launcher = null) {
+  const isHeadless = resolveEffectiveHeadless(headless);
   const args = [
     '--no-sandbox',
     '--disable-setuid-sandbox',
@@ -346,7 +360,8 @@ async function launchBrowser(headless) {
   if (isHeadless) {
     args.push('--disable-gpu');
   }
-  return puppeteer.launch({
+  const launchFn = _launcher || puppeteer.launch.bind(puppeteer);
+  return launchFn({
     headless: isHeadless ? 'new' : false,
     defaultViewport: isHeadless ? { width: 1920, height: 1080 } : null,
     timeout: 60000,
@@ -10300,7 +10315,8 @@ async function executeOracleRoleRemediation({
       let probeBrowser = null;
       try {
         updateJob(jobId, { status: 'DISCOVERING_HIERARCHY', progress: 8, message: 'Discovering live costed privilege, granting roles & immediate parents (read-only)...' });
-        probeBrowser = await dLaunch(false);
+        const probeHeadless = resolveEffectiveHeadless(false);
+        probeBrowser = await dLaunch(probeHeadless);
         const probePage = await probeBrowser.newPage();
         if (typeof probePage.setUserAgent === 'function') {
           await probePage.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36');
@@ -10515,22 +10531,6 @@ async function executeOracleRoleRemediation({
             // Never treat uploaded dashboard employees as verified live Oracle membership proof.
             const effDirectUsers = liveDirectUsers !== null ? liveDirectUsers : [];
             const effParentUsers = liveInheritedUsers !== null ? liveInheritedUsers : [];
-            const directEmployeeCount = immediateParentCode ? effParentUsers.length : effDirectUsers.length;
-            const usersForRows = [...new Set([...effDirectUsers, ...effParentUsers])];
-            const filteredUsersForRows = empLogins.length > 0
-              ? usersForRows.filter(u => empLogins.some(e => e.toUpperCase() === u.toUpperCase()))
-              : usersForRows;
-
-            discoveredCandidatePaths.push({
-              type: immediateParentCode ? 'HIERARCHY_1_PARENT' : 'DIRECT',
-              grantingRoleCode: r.originalRoleCode,
-              grantingRoleName: r.originalRoleName || r.originalRoleCode,
-              grantingRoleType: liveType || r.originalRoleType || 'UNKNOWN',
-              immediateParentCode,
-              immediateParentName,
-              topCode,
-              hierarchyPath: lp.roleCodes.slice(0, 2),
-              directEmployeeCount,
               suspendedDirectUsers,
               memberDiscoveryVerified,
               directAssignedUsers: effDirectUsers,
@@ -11838,7 +11838,8 @@ async function executeValidatedHierarchyPlan({
   const hasBulk = bulkAssignOps.length > 0;
   const hasVisible = visibleAssignOps.length > 0;
   const assignmentMode = (hasBulk && hasVisible) ? 'HYBRID' : (hasBulk ? 'BULK_API' : 'BROWSER_INDIVIDUAL');
-  const effectiveHeadless = hasVisible ? false : Boolean(headless);
+  const forceCloudHeadless = isCloudHeadlessForced();
+  const effectiveHeadless = resolveEffectiveHeadless(hasVisible ? false : headless);
 
   appendLog(jobId, `[${new Date().toISOString()}] Execution plan prepared.`);
 
@@ -11846,13 +11847,15 @@ async function executeValidatedHierarchyPlan({
     status: 'INITIALIZING',
     progress: 5,
     assignmentMode,
+    headless: effectiveHeadless,
+    browserMode: effectiveHeadless ? 'HEADLESS' : 'VISIBLE',
     currentHierarchy: (plan.proposedRoles || []).map(r => `${r.originalRoleCode} → ${r.newRoleCode}`).join(' | '),
     message: `Executing unified validated plan (${plan.proposedRoles?.length || 0} roles, ${assignmentMode})...`,
     logs: [
       ...(activeJobs.get(jobId)?.logs || []),
       `🚀 Starting Unified Validated Remediation Plan (${plan.planId})`,
       `🔑 Costly Privilege: ${plan.privilegeCode} → Mandatory Alternative: ${plan.alternativePrivilege}`,
-      `👁 Browser Mode: ${effectiveHeadless ? 'Headless' : 'Visible Chrome (Real-Time Operator View)'} | Assignment Mode: ${assignmentMode}`,
+      `👁 Browser Mode: ${effectiveHeadless ? (forceCloudHeadless ? 'Headless (Render/Cloud Enforced)' : 'Headless') : 'Visible Chrome (Real-Time Operator View)'} | Assignment Mode: ${assignmentMode}`,
       `🎭 Bottom-Up Sequence: ${(plan.proposedRoles || []).map(r => `${r.originalRoleCode} → ${r.newRoleCode}`).join(' | ')}`
     ],
     roleCodeMap: { ...(effectiveResumeJournal?.roleCodeMap || plan.roleCodeMap || {}) },
@@ -12658,6 +12661,9 @@ module.exports = {
   validateOperationRoleSearch,
   buildPlannedSearchSequence,
   addUsersToRoleInWizard,
+  isCloudHeadlessForced,
+  resolveEffectiveHeadless,
+  launchBrowser,
   getJobStatus,
   getAllJobs
 };

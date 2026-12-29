@@ -3012,3 +3012,159 @@ test('TwoFixes 1: validateOperationRoleSearch blocks COPY_ROLE_CONFLICT_CHECK on
   }
   assert.equal(privSearchCalled, false, 'Privilege discovery MUST NOT run after loginToOracle fails');
 });
+
+test('RenderHeadless 1: Forces headless on RENDER or RPA_FORCE_HEADLESS while preserving visible mode locally and 20-wizard/bulk split', async () => {
+  const origRender = process.env.RENDER;
+  const origForce = process.env.RPA_FORCE_HEADLESS;
+  const origRo = process.env.REMEDIATION_READ_ONLY;
+  const origLive = process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED;
+
+  const restoreEnv = () => {
+    if (origRender === undefined) delete process.env.RENDER; else process.env.RENDER = origRender;
+    if (origForce === undefined) delete process.env.RPA_FORCE_HEADLESS; else process.env.RPA_FORCE_HEADLESS = origForce;
+    if (origRo === undefined) delete process.env.REMEDIATION_READ_ONLY; else process.env.REMEDIATION_READ_ONLY = origRo;
+    if (origLive === undefined) delete process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED; else process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED = origLive;
+  };
+
+  let capturedLaunchOpts = null;
+  const mockLauncher = async (opts) => {
+    capturedLaunchOpts = opts;
+    return { close: async () => {} };
+  };
+
+  try {
+    // 1) Local mode (no RENDER / RPA_FORCE_HEADLESS) preserves visible Chrome
+    delete process.env.RENDER;
+    delete process.env.RPA_FORCE_HEADLESS;
+    assert.equal(rpa.isCloudHeadlessForced(), false);
+    assert.equal(rpa.resolveEffectiveHeadless(false), false);
+    assert.equal(rpa.resolveEffectiveHeadless(true), true);
+    await rpa.launchBrowser(false, mockLauncher);
+    assert.equal(capturedLaunchOpts.headless, false);
+    assert.equal(capturedLaunchOpts.defaultViewport, null);
+    assert.equal(capturedLaunchOpts.args.includes('--disable-gpu'), false);
+
+    // 2) RENDER=false & RPA_FORCE_HEADLESS=false stays visible locally
+    process.env.RENDER = 'false';
+    process.env.RPA_FORCE_HEADLESS = 'false';
+    assert.equal(rpa.isCloudHeadlessForced(), false);
+    assert.equal(rpa.resolveEffectiveHeadless(false), false);
+
+    // 3) RENDER=true forces headless even when caller requests false
+    process.env.RENDER = 'true';
+    delete process.env.RPA_FORCE_HEADLESS;
+    assert.equal(rpa.isCloudHeadlessForced(), true);
+    assert.equal(rpa.resolveEffectiveHeadless(false), true);
+    await rpa.launchBrowser(false, mockLauncher);
+    assert.equal(capturedLaunchOpts.headless, 'new');
+    assert.deepEqual(capturedLaunchOpts.defaultViewport, { width: 1920, height: 1080 });
+    assert.equal(capturedLaunchOpts.args.includes('--disable-gpu'), true);
+
+    // 4) Explicit RPA_FORCE_HEADLESS=true forces headless even without RENDER
+    delete process.env.RENDER;
+    process.env.RPA_FORCE_HEADLESS = 'true';
+    assert.equal(rpa.isCloudHeadlessForced(), true);
+    await rpa.launchBrowser(false, mockLauncher);
+    assert.equal(capturedLaunchOpts.headless, 'new');
+
+    // 5) Full executeValidatedHierarchyPlan with 24 users (20 wizard + 4 bulk)
+    process.env.REMEDIATION_READ_ONLY = 'false';
+    process.env.ORACLE_LIVE_MODIFICATIONS_ENABLED = 'true';
+    const users = Array.from({ length: 24 }, (_, i) => `rh_u${String(i + 1).padStart(2, '0')}`);
+    const makePlan = (id) => ({
+      planId: id,
+      status: 'READY',
+      privilegeCode: 'HRA_CREATE_PERFORMANCE_DOCUMENT_BY_WORKER_PRIV',
+      addAlternativePrivilege: false,
+      alternativePrivilege: null,
+      grantingRoleCode: 'ORA_HRA_PERF_WORKER_DUTY',
+      assignedRoleCodes: ['PER_EMPLOYEE_ABSTRACT'],
+      selectedPaths: [{ privilegeRoleCode: 'ORA_HRA_PERF_WORKER_DUTY', roleCodes: ['ORA_HRA_PERF_WORKER_DUTY', 'PER_EMPLOYEE_ABSTRACT'] }],
+      approvedEmployeeLogins: [...users],
+      proposedRoles: [
+        { originalRoleCode: 'ORA_HRA_PERF_WORKER_DUTY', originalRoleName: 'Perf Worker', originalRoleType: 'DUTY_ROLE', newRoleCode: 'XX_HRA_PERF_WORKER_DUTY', newRoleName: 'XX Perf Worker' },
+        { originalRoleCode: 'PER_EMPLOYEE_ABSTRACT', originalRoleName: 'Employee Abstract', originalRoleType: 'ABSTRACT_ROLE', newRoleCode: 'XX_PER_EMPLOYEE_ABSTRACT', newRoleName: 'XX Employee Abstract' },
+      ],
+      operations: [
+        { operation: 'COPY_ROLE', originalRoleCode: 'ORA_HRA_PERF_WORKER_DUTY', newRoleCode: 'XX_HRA_PERF_WORKER_DUTY', newRoleName: 'XX Perf Worker' },
+        { operation: 'REMOVE_PRIVILEGE', originalRoleCode: 'ORA_HRA_PERF_WORKER_DUTY', roleCode: 'XX_HRA_PERF_WORKER_DUTY', privilegeCode: 'HRA_CREATE_PERFORMANCE_DOCUMENT_BY_WORKER_PRIV' },
+        { operation: 'VERIFY_ROLE', originalRoleCode: 'ORA_HRA_PERF_WORKER_DUTY', roleCode: 'XX_HRA_PERF_WORKER_DUTY', roleName: 'XX Perf Worker', rejectPrivilege: 'HRA_CREATE_PERFORMANCE_DOCUMENT_BY_WORKER_PRIV' },
+        { operation: 'COPY_ROLE', originalRoleCode: 'PER_EMPLOYEE_ABSTRACT', newRoleCode: 'XX_PER_EMPLOYEE_ABSTRACT', newRoleName: 'XX Employee Abstract' },
+        { operation: 'REPLACE_CHILD_ROLE', parentOriginalCode: 'PER_EMPLOYEE_ABSTRACT', parentNewCode: 'XX_PER_EMPLOYEE_ABSTRACT', removeChildCode: 'ORA_HRA_PERF_WORKER_DUTY', addChildCode: 'XX_HRA_PERF_WORKER_DUTY' },
+        { operation: 'VERIFY_ROLE', originalRoleCode: 'PER_EMPLOYEE_ABSTRACT', roleCode: 'XX_PER_EMPLOYEE_ABSTRACT', roleName: 'XX Employee Abstract', requiredChildOriginalCodes: ['ORA_HRA_PERF_WORKER_DUTY'], requiredChildCodes: ['XX_HRA_PERF_WORKER_DUTY'] },
+        ...users.map(u => ({ operation: 'REPLACE_EMPLOYEE_ASSIGNMENT', approved: true, employeeLogin: u, originalAssignedRoleCode: 'PER_EMPLOYEE_ABSTRACT', newAssignedRoleCode: 'XX_PER_EMPLOYEE_ABSTRACT' })),
+      ],
+      assignmentChanges: users.map(u => ({ employeeLogin: u, originalAssignedRoleCode: 'PER_EMPLOYEE_ABSTRACT', newAssignedRoleCode: 'XX_PER_EMPLOYEE_ABSTRACT' })),
+    });
+
+    const runScenario = async (jobId, renderEnv) => {
+      if (renderEnv) process.env.RENDER = renderEnv; else delete process.env.RENDER;
+      delete process.env.RPA_FORCE_HEADLESS;
+      let launchedWith = null;
+      let wizardCount = 0;
+      let bulkCount = 0;
+      const userRoles = new Map(users.map(u => [u, new Set(['PER_EMPLOYEE_ABSTRACT'])]));
+      const mockPage = { close: async () => {}, url: () => 'https://mock.oraclecloud.com', goto: async () => {}, evaluate: async () => null };
+      const res = await rpa.executeValidatedHierarchyPlan({
+        jobId,
+        podUrl: 'https://mock.oraclecloud.com',
+        username: 'mock_user',
+        password: 'mock_password',
+        plan: makePlan(`plan_${jobId}`),
+        headless: false,
+        approved: true,
+        freshStart: true,
+        allowRoleReuse: false,
+        requireLiveHierarchyCheck: false,
+        _deps: {
+          launchBrowser: async (h) => { launchedWith = h; return { newPage: async () => mockPage, close: async () => {} }; },
+          loginToOracle: async () => {},
+          searchPrivilegeAndExpandTowardsUsers: async () => ({ foundInTable: true, matchedColumn: 'ROLE_CODE', roleCode: 'ORA_HRA_PERF_WORKER_DUTY', privilegeMatched: true, indirectRelationships: { verified: true } }),
+          setShowRolesInHierarchy: async () => {},
+          captureProof: async () => null,
+          createAdapter: () => ({
+            proofScreenshots: [],
+            findRoleByCode: async (c) => (c === 'ORA_HRA_PERF_WORKER_DUTY' || c === 'PER_EMPLOYEE_ABSTRACT' ? { roleCode: c, roleName: c } : null),
+            copyRole: async (_o, _n, next) => ({ roleCode: next, roleName: next }),
+            removePrivilegeFromCurrentRole: async () => {},
+            addPrivilegeToCurrentRole: async () => {},
+            replaceChildRoleInCurrentRole: async () => {},
+            verifyChildReplacement: async () => true,
+            stageUsersInCurrentRole: async (us, op) => { wizardCount += us.length; us.forEach(u => userRoles.get(u)?.add(op.roleCode)); },
+            submitCurrentRole: async () => ({ processId: '888001', submitted: true }),
+            verifyRole: async (c) => ({ verified: true, roleCode: c, hasCostedPrivilege: false, missingRequiredChildren: [], remainingForbiddenChildren: [] }),
+            hasAssignment: async (u, r) => Boolean(userRoles.get(u)?.has(r)),
+            addAssignment: async (u, r) => { userRoles.get(u)?.add(r); },
+            removeAssignment: async (u, r) => { userRoles.get(u)?.delete(r); },
+            hasCostedPrivilege: async () => false,
+          }),
+          syncBulkUsersAfterRoleSubmit: async ({ roleEmployees, newRoleCode, oldRoleCode }) => {
+            bulkCount += roleEmployees.length;
+            roleEmployees.forEach(u => { userRoles.get(u)?.add(newRoleCode); userRoles.get(u)?.delete(oldRoleCode); });
+            return { verifiedAssignedLogins: [...roleEmployees], unresolvedUsers: [], failedAssignUsers: [], unverifiedAssignUsers: [], failedRevokeUsers: [], unverifiedRevokeUsers: [] };
+          },
+        },
+      });
+      const job = rpa.getJobStatus(jobId);
+      return { res, launchedWith, wizardCount, bulkCount, job };
+    };
+
+    const localRun = await runScenario('rh_local', null);
+    assert.equal(localRun.res.status, 'COMPLETED');
+    assert.equal(localRun.launchedWith, false, 'Local run must stay visible when hasVisible=true');
+    assert.equal(localRun.job.browserMode, 'VISIBLE');
+    assert.equal(localRun.wizardCount, 20);
+    assert.equal(localRun.bulkCount, 4);
+
+    const renderRun = await runScenario('rh_render', 'true');
+    assert.equal(renderRun.res.status, 'COMPLETED');
+    assert.equal(renderRun.launchedWith, true, 'Render run MUST force headless even when hasVisible=true');
+    assert.equal(renderRun.job.browserMode, 'HEADLESS');
+    assert.equal(renderRun.job.headless, true);
+    assert.ok((renderRun.job.logs || []).some(l => l.includes('Headless (Render/Cloud Enforced)')), 'Must report effective cloud-enforced headless browser mode');
+    assert.equal(renderRun.wizardCount, 20);
+    assert.equal(renderRun.bulkCount, 4);
+  } finally {
+    restoreEnv();
+  }
+});
