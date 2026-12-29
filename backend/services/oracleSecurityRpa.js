@@ -10681,6 +10681,121 @@ async function executeOracleRoleRemediation({
         const discoveredCandidatePaths = [];
         const discoveredCatalog = [...catalog];
         const discoveredImpacts = { ...aggregatePrivilegeImpacts };
+        const discoveredParents = new Set();
+        let combinedDiscoveryStatus = 'NO_PARENTS_CONFIRMED';
+
+        for (const r of targetRoles) {
+          const liveType = await dDetectType(probePage, r.originalRoleName || r.originalRoleCode, r.originalRoleCode, jobId, r.originalRoleType, { podUrl, username, password });
+          if (liveType && liveType !== 'UNKNOWN') {
+            discoveredCatalog.push({ ROLE_CODE: r.originalRoleCode, ROLE_NAME: r.originalRoleName || r.originalRoleCode, ROLE_TYPE: liveType });
+          }
+          if (liveType === 'AGGREGATE_PRIVILEGE') {
+            discoveredImpacts[r.originalRoleCode] = await dInspectAgg(probePage, podUrl, r.originalRoleCode, jobId);
+          } else {
+            // Verify that the supplied granting role actually holds the costed privilege directly
+            const grantCheck = await dInspectRole(probePage, podUrl, r.originalRoleCode, jobId, { requirePrivilege: privilegeToStrip });
+            if (grantCheck.uncertain) {
+              const msg = `Could not verify direct grant of "${privilegeToStrip}" on "${r.originalRoleCode}": ${grantCheck.reasons.join(' | ')}`;
+              const mr = [{ stage: 'VERIFY_DIRECT_GRANT', roleCode: r.originalRoleCode, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
+              updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
+              return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
+            }
+            if (!grantCheck.verified) {
+              const msg = `Rejected grantingRoleCode "${r.originalRoleCode}": costed privilege "${privilegeToStrip}" is not directly granted to this role.`;
+              const mr = [{ stage: 'VERIFY_DIRECT_GRANT', roleCode: r.originalRoleCode, reason: msg }];
+              updateJob(jobId, { status: 'BLOCKED', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
+              return { success: false, status: 'BLOCKED', jobId, roleCodeMap: {}, manualReview: mr };
+            }
+          }
+
+          const selParentClean = String(selectedParentRoleCode || '').trim();
+          const selParentUp = selParentClean.toUpperCase();
+          const liveHier = await dDiscoverHier(probePage, podUrl, r.originalRoleCode, r.originalRoleName || r.originalRoleCode, jobId, { podUrl, username, password, selectedParentRoleCode: selParentClean });
+          if (!liveHier.verified || liveHier.discoveryStatus === 'DISCOVERY_INCOMPLETE') {
+            const msg = liveHier.reason || `Live Oracle hierarchy discovery incomplete for "${r.originalRoleCode}".`;
+            const mr = [{ stage: 'HIERARCHY_DISCOVERY', roleCode: r.originalRoleCode, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
+            updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
+            return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
+          }
+          if (liveHier.discoveryStatus === 'PARENTS_FOUND') combinedDiscoveryStatus = 'PARENTS_FOUND';
+
+          // Strict one-level remediation: inspect ONLY immediate parent nodes (roleCodes[1]),
+          // and when selectedParentRoleCode is supplied, restrict strictly to that exact immediate parent.
+          const allImmediateParentCodeSet = new Set(
+            (liveHier.paths || [])
+              .filter(lp => Array.isArray(lp.roleCodes) && lp.roleCodes.length >= 2)
+              .map(lp => String(lp.roleCodes[1] || '').trim().toUpperCase())
+              .filter(Boolean)
+          );
+          if (selParentUp && !allImmediateParentCodeSet.has(selParentUp)) {
+            const msg = `Selected immediate parent "${selParentClean}" was not found directly inheriting "${r.originalRoleCode}" in live Oracle. Stopped without probing other parents or ancestors.`;
+            appendLog(jobId, `  ⛔ ${msg}`);
+            const mr = [{ stage: 'HIERARCHY_DISCOVERY', roleCode: r.originalRoleCode, parentRoleCode: selParentClean, discoveryStatus: 'DISCOVERY_INCOMPLETE', reason: msg }];
+            updateJob(jobId, { status: 'MANUAL_REVIEW', progress: 0, error: msg, message: msg, roleCodeMap: {}, manualReview: mr });
+            return { success: false, status: 'MANUAL_REVIEW', jobId, discoveryStatus: 'DISCOVERY_INCOMPLETE', roleCodeMap: {}, manualReview: mr };
+          }
+          const immediateParentCodeSet = selParentUp ? new Set([selParentUp]) : allImmediateParentCodeSet;
+          for (const node of liveHier.nodes) {
+            const nodeCodeUp = String(node.roleCode || '').trim().toUpperCase();
+            if (!immediateParentCodeSet.has(nodeCodeUp)) continue;
+            const alreadyTyped = discoveredCatalog.some(c =>
+              String(c.ROLE_CODE || '').trim().toUpperCase() === nodeCodeUp &&
+              c.ROLE_TYPE && String(c.ROLE_TYPE).toUpperCase() !== 'UNKNOWN'
+            );
+            if (alreadyTyped) {
+              appendLog(jobId, `  ℹ Skipping duplicate role-type search for "${node.roleCode}" (verified type already in catalog).`);
+              continue;
+            }
+            appendLog(jobId, `[SEARCH] stage=DETECT_IMMEDIATE_PARENT_TYPE expected=${node.roleCode} actual=${node.roleCode} purpose=Verify immediate parent role type (one-level scope)`);
+            const nt = await dDetectType(probePage, node.roleName || node.roleCode, node.roleCode, jobId, '', { podUrl, username, password });
+            if (nt && nt !== 'UNKNOWN') {
+              discoveredCatalog.push({ ROLE_CODE: node.roleCode, ROLE_NAME: node.roleName || node.roleCode, ROLE_TYPE: nt });
+            }
+          }
+          const empLogins = (r.employees || []).map(e => (typeof e === 'string' ? e : (e.username || e.userLogin || e.login || e.id || e.name || '')).trim()).filter(Boolean);
+          const seenCandidateEdge = new Set();
+          const memberCache = new Map();
+          const pathsToInspect = selParentUp
+            ? (liveHier.paths || []).filter(lp => Array.isArray(lp.roleCodes) && lp.roleCodes.length >= 2 && String(lp.roleCodes[1] || '').trim().toUpperCase() === selParentUp)
+            : (liveHier.paths || []);
+          for (const lp of pathsToInspect) {
+            const immediateParentCode = lp.roleCodes.length >= 2 ? lp.roleCodes[1] : null;
+            const immediateParentName = immediateParentCode
+              ? ((liveHier.nodes.find(n => n.roleCode === immediateParentCode)?.roleName) || immediateParentCode)
+              : '';
+            const assignedCode = immediateParentCode || r.originalRoleCode;
+            const edgeKey = `${r.originalRoleCode.toUpperCase()}|${assignedCode.toUpperCase()}`;
+            if (seenCandidateEdge.has(edgeKey)) continue;
+            seenCandidateEdge.add(edgeKey);
+            const topCode = lp.roleCodes[lp.roleCodes.length - 1];
+
+            // Retrieve verified active direct members for the assigned role (paginated; never samples 15 users or uses placeholders!)
+            let liveDirectUsers = Array.isArray(lp.directAssignedUsers) ? lp.directAssignedUsers : null;
+            let liveInheritedUsers = Array.isArray(lp.assignedUsers) ? lp.assignedUsers : null;
+            let memberDiscoveryVerified = Boolean(liveDirectUsers || liveInheritedUsers);
+            let suspendedDirectUsers = [];
+            if (!memberDiscoveryVerified) {
+              const cacheKey = assignedCode.toUpperCase();
+              if (!memberCache.has(cacheKey)) {
+                const memRes = await dDiscoverMembers({ roleCode: assignedCode, podUrl, username, password }).catch(() => ({
+                  verified: false, activeDirectUsers: [], suspendedDirectUsers: [], directEmployeeCount: 0,
+                }));
+                memberCache.set(cacheKey, memRes);
+              }
+              const memRes = memberCache.get(cacheKey);
+              memberDiscoveryVerified = Boolean(memRes?.verified);
+              suspendedDirectUsers = Array.isArray(memRes?.suspendedDirectUsers) ? memRes.suspendedDirectUsers : [];
+              if (immediateParentCode) {
+                liveDirectUsers = [];
+                liveInheritedUsers = Array.isArray(memRes?.activeDirectUsers) ? memRes.activeDirectUsers : [];
+              } else {
+                liveDirectUsers = Array.isArray(memRes?.activeDirectUsers) ? memRes.activeDirectUsers : [];
+                liveInheritedUsers = [];
+              }
+            }
+            // Never treat uploaded dashboard employees as verified live Oracle membership proof.
+            const effDirectUsers = liveDirectUsers !== null ? liveDirectUsers : [];
+            const effParentUsers = liveInheritedUsers !== null ? liveInheritedUsers : [];
             const directEmployeeCount = immediateParentCode ? effParentUsers.length : effDirectUsers.length;
             const usersForRows = [...new Set([...effDirectUsers, ...effParentUsers])];
             const filteredUsersForRows = empLogins.length > 0
