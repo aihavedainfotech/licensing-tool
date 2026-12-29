@@ -7,6 +7,7 @@ import {
 } from 'lucide-react'
 import type { Employee, Role } from '../types'
 import EssentialExecutionSteps, { getDeduplicatedLogs } from './EssentialExecutionSteps'
+import LiveBrowserPreview from './LiveBrowserPreview'
 import { apiUrl, proofAssetUrl } from '../config/api'
 
 interface RemediationModalProps {
@@ -182,6 +183,8 @@ export default function RemediationModal({
   const [rpaAltPrivStatus, setRpaAltPrivStatus] = useState<string>('')
   const [rpaAltPrivReason, setRpaAltPrivReason] = useState<string>('')
   const [rpaAssignmentMode, setRpaAssignmentMode] = useState<string>('')
+  const [rpaBrowserMode, setRpaBrowserMode] = useState<string>('')
+  const [showLivePreview, setShowLivePreview] = useState<boolean>(false)
   const [, setRpaFinalPrivStatus] = useState<Record<string, { status: string; reason?: string }>>({})
   const [rpaUserSyncSummary, setRpaUserSyncSummary] = useState<{
     oldRoleCode?: string
@@ -666,6 +669,8 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
     const scopedEmployeeCount = filterToScope(primaryRole.employees || []).length
 
     setIsRpaRunning(true)
+    setShowLivePreview(true)
+    setRpaBrowserMode('')
     setRpaJobId(null)
     setRpaStatus('INITIALIZING')
     setRpaProgress(5)
@@ -752,6 +757,8 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
             setRpaProgress(statusData.progress || 0)
             setRpaMessage(statusData.message || '')
             if (statusData.logs) setRpaLogs(statusData.logs)
+            if (statusData.assignmentMode) setRpaAssignmentMode(statusData.assignmentMode)
+            if (statusData.browserMode) setRpaBrowserMode(statusData.browserMode)
             if (statusData.proofScreenshot) setRpaScreenshot(statusData.proofScreenshot)
             if (statusData.userSyncSummary) setRpaUserSyncSummary(statusData.userSyncSummary)
             if (statusData.roleCodeMap) setRpaRoleCodeMap(statusData.roleCodeMap)
@@ -1804,6 +1811,8 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
                             disabled={isRpaRunning || liveWritesBlocked || (requiresAggApproval && !aggregateImpactApproved)}
                             onClick={async () => {
                               setIsRpaRunning(true)
+                              setShowLivePreview(true)
+                              setRpaBrowserMode('')
                               setRpaStatus('INITIALIZING')
                               setRpaError(null)
                               const allowAgg = Boolean(requiresAggApproval && aggregateImpactApproved)
@@ -1852,6 +1861,8 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
                                   setRpaProgress(sd.progress || 0)
                                   setRpaMessage(sd.message || '')
                                   if (sd.logs) setRpaLogs(sd.logs)
+                                  if (sd.assignmentMode) setRpaAssignmentMode(sd.assignmentMode)
+                                  if (sd.browserMode) setRpaBrowserMode(sd.browserMode)
                                   if (sd.proofScreenshot) setRpaScreenshot(sd.proofScreenshot)
                                   if (sd.userSyncSummary) setRpaUserSyncSummary(sd.userSyncSummary)
                                   if (sd.roleCodeMap) setRpaRoleCodeMap(sd.roleCodeMap)
@@ -2041,6 +2052,18 @@ curl -X PATCH "https://<your-fusion-pod>/hcmRestApi/scim/Roles/<${customCode}_GU
                         </div>
                       )
                     })()}
+
+                    {/* Auto-opening Live Browser Preview (2s masked JPEG polling, zero RPA logic changes) */}
+                    {showLivePreview && (
+                      <LiveBrowserPreview
+                        jobId={rpaJobId}
+                        isRunning={isRpaRunning}
+                        status={rpaStatus}
+                        browserMode={rpaBrowserMode}
+                        fallbackScreenshot={rpaScreenshot}
+                        onClose={() => setShowLivePreview(false)}
+                      />
+                    )}
 
                     {/* 11 Flow-Aware Execution Steps + compact unresolved employee summary */}
                     <EssentialExecutionSteps
