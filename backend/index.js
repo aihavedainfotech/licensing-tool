@@ -43,7 +43,59 @@ const genAI = new GoogleGenAI({
   location: 'us-central1',
 });
 
-async function generateAIContent(selectedModel, systemPrompt, userPrompt, temperature, isJson) {
+const DEEPSEEK_TIMEOUT_MS = Number(process.env.DEEPSEEK_TIMEOUT_MS) || 20000;
+const AI_INSIGHT_CACHE_TTL_MS = Number(process.env.AI_INSIGHT_CACHE_TTL_MS) || (6 * 60 * 60 * 1000);
+const MAX_AI_INSIGHT_CACHE = 500;
+let privilegesConfigVersion = 0;
+const aiInsightCache = new Map();
+const aiInsightInFlight = new Map();
+
+function invalidateAiInsightCache() {
+  privilegesConfigVersion++;
+  aiInsightCache.clear();
+  aiInsightInFlight.clear();
+}
+
+function getAiInsightCache(key) {
+  const entry = aiInsightCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.storedAt > AI_INSIGHT_CACHE_TTL_MS) {
+    aiInsightCache.delete(key);
+    return null;
+  }
+  aiInsightCache.delete(key);
+  aiInsightCache.set(key, entry);
+  return entry.data;
+}
+
+function setAiInsightCache(key, data) {
+  if (aiInsightCache.has(key)) aiInsightCache.delete(key);
+  while (aiInsightCache.size >= MAX_AI_INSIGHT_CACHE) {
+    const oldestKey = aiInsightCache.keys().next().value;
+    aiInsightCache.delete(oldestKey);
+  }
+  aiInsightCache.set(key, { data, storedAt: Date.now() });
+}
+
+function getPrivilegeCacheContext(privilegeName, serviceName, configData) {
+  const pUp = String(privilegeName || '').trim().toUpperCase();
+  const sLow = String(serviceName || '').trim().toLowerCase();
+  let inCatalog = 0;
+  if (Array.isArray(configData)) {
+    for (const svc of configData) {
+      const name = String(svc?.service_name || svc?.serviceName || '').trim().toLowerCase();
+      if (sLow && name && name !== sLow && !name.includes(sLow) && !sLow.includes(name)) continue;
+      for (const entry of Array.isArray(svc?.privileges) ? svc.privileges : []) {
+        const code = String(typeof entry === 'string' ? entry : (entry?.code || entry?.privilege || '')).trim().toUpperCase();
+        if (code === pUp) { inCatalog = 1; break; }
+      }
+      if (inCatalog) break;
+    }
+  }
+  return `v${privilegesConfigVersion}:cat${inCatalog}`;
+}
+
+async function generateAIContent(selectedModel, systemPrompt, userPrompt, temperature, isJson, options = {}) {
   if (selectedModel.startsWith('gemini')) {
     const resp = await genAI.models.generateContent({
       model: selectedModel,
@@ -73,30 +125,67 @@ async function generateAIContent(selectedModel, systemPrompt, userPrompt, temper
       messages.push({ role: 'user', content: userPrompt });
     }
 
-    const response = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: selectedModel,
-        messages,
-        temperature,
-        response_format: isJson ? { type: "json_object" } : undefined
-      })
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`DeepSeek API Error: ${errText}`);
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEEPSEEK_TIMEOUT_MS;
+    const maxTokens = Number(options.maxTokens) > 0 ? Number(options.maxTokens) : undefined;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort();
+      else options.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    const data = await response.json();
-    return {
-      content: data.choices[0].message.content,
-      usage: data.usage
+    const bodyPayload = {
+      model: selectedModel,
+      messages,
+      temperature,
+      ...(isJson ? { response_format: { type: 'json_object' } } : {}),
+      ...(maxTokens ? { max_tokens: maxTokens } : {}),
     };
+
+    try {
+      const response = await fetch('https://api.deepseek.com/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(bodyPayload),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        const err = new Error(`DeepSeek API Error (HTTP ${response.status}): ${errText}`);
+        err.status = response.status === 429 ? 429 : 502;
+        throw err;
+      }
+
+      const data = await response.json();
+      return {
+        content: data.choices[0].message.content,
+        usage: data.usage
+      };
+    } catch (err) {
+      if (timedOut || err?.name === 'AbortError') {
+        const timeoutErr = new Error(
+          timedOut
+            ? `DeepSeek API request timed out after ${Math.round(timeoutMs / 1000)}s. Please retry.`
+            : 'AI insight request was cancelled.'
+        );
+        timeoutErr.code = timedOut ? 'DEEPSEEK_TIMEOUT' : 'ABORTED';
+        timeoutErr.status = timedOut ? 504 : 499;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (options.signal) options.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 // Configure multer for memory storage
@@ -1648,45 +1737,94 @@ function normalizeAiInsightResponse(rawParsed, privilegeName, serviceName, confi
 
 /* ── POST /api/ai-insight ────────────────────────────────────────────────────────── */
 app.post('/api/ai-insight', async (req, res) => {
+  const tStart = Date.now();
+  // Explicitly extract ONLY minimal metadata — never include employee arrays or large payloads in prompts
+  const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
+  const privilegeName = String(rawBody.privilegeName || '').trim();
+  const serviceName = String(rawBody.serviceName || '').trim();
+  const selectedModel = (!rawBody.model || rawBody.model === 'deepseek') ? 'deepseek-chat' : String(rawBody.model).trim();
+  const forceRefresh = rawBody.forceRefresh === true;
+
+  if (!privilegeName) return res.status(400).json({ error: 'privilegeName is required' });
+
+  const ctxTag = getPrivilegeCacheContext(privilegeName, serviceName, cachedPrivilegesConfig);
+  const cacheKey = `${privilegeName.toUpperCase()}|${serviceName.toLowerCase()}|${selectedModel}|${ctxTag}`;
+
   try {
-    const { privilegeName, serviceName, model } = req.body;
-    if (!privilegeName) return res.status(400).json({ error: 'privilegeName is required' });
+    // 1) Serve from bounded in-memory cache (unless forceRefresh requested via Retry)
+    if (!forceRefresh) {
+      const cached = getAiInsightCache(cacheKey);
+      if (cached) {
+        const totalMs = Date.now() - tStart;
+        console.log(`⚡ [AI Insight] priv=${privilegeName} model=${selectedModel} cache=HIT total=${totalMs}ms`);
+        return res.json({ ...cached, cached: true, coalesced: false, timings: { totalMs, prepMs: totalMs, deepseekMs: 0, parseNormalizeMs: 0 } });
+      }
+    }
 
-    const apiKey = process.env.DEEPSEEK_API_KEY;
-    // Normalize model name: frontend may send 'deepseek' but API needs 'deepseek-chat'
-    const selectedModel = (!model || model === 'deepseek') ? 'deepseek-chat' : model;
+    // 2) Coalesce duplicate in-flight requests for the exact same privilege/context
+    let pending = !forceRefresh ? aiInsightInFlight.get(cacheKey) : null;
+    if (pending) {
+      const sharedResult = await pending;
+      const totalMs = Date.now() - tStart;
+      console.log(`🔗 [AI Insight] priv=${privilegeName} model=${selectedModel} cache=COALESCED total=${totalMs}ms`);
+      return res.json({ ...sharedResult, cached: false, coalesced: true, timings: { ...(sharedResult.timings || {}), waitTotalMs: totalMs } });
+    }
 
-    // Recommendation stage ONLY — licensing/existence verification happens separately on backend + Oracle RPA.
-    const systemPrompt = `You are an Oracle Fusion Cloud Licensing Expert.
-The user is inquiring about the privilege: "${privilegeName}"${serviceName ? ` under the service "${serviceName}"` : ''}.
+    // Compact prompt (~140 tokens vs ~350 tokens) — preserves exact JSON contract & classification rules
+    const systemPrompt = `Oracle Fusion Cloud Licensing Expert.
+Analyze privilege "${privilegeName}"${serviceName ? ` (service: "${serviceName}")` : ''}.
+Return ONLY valid JSON (all values plain strings, no markdown):
+{
+  "explanation": "2-3 concise sentences on what this privilege does.",
+  "alternative": "1-2 concise sentences on the closest lower-cost, read-only, or self-service Oracle privilege or duty role candidate.",
+  "costedPrivilege": "${privilegeName}",
+  "costedPrivilegeCosted": "Yes",
+  "alternatePrivilege": "Real Oracle code of best candidate privilege (preferred) or duty role, or 'None' only if none exists. Never invent codes.",
+  "alternatePrivilegeObjectType": "PRIVILEGE | ROLE | UNKNOWN",
+  "alternatePrivilegeCosted": "Unknown",
+  "impact": "Specific functional distinction/edge case if replaced, or empty string if only generic access loss."
+}`;
 
-Provide the response in two distinct methods inside a strictly formatted JSON object with these exact keys.
-Focus on functional recommendation only; Oracle existence and licensing verification will be performed separately by our system.
+    const prepMs = Date.now() - tStart;
 
-[For Method 1 - Detailed 2-3 Line Narrative]:
-- "explanation": A concise 2 to 3 sentence explanation of what this privilege is and what core business functionality it provides (MUST BE A STRING).
-- "alternative": A concise 1 to 2 sentence recommendation of the closest functionally suitable lower-cost, read-only, or self-service Oracle privilege or duty role candidate (MUST BE A STRING).
+    const workPromise = (async () => {
+      const tAiStart = Date.now();
+      const aiResp = await generateAIContent(selectedModel, systemPrompt, null, 0.2, true, {
+        timeoutMs: DEEPSEEK_TIMEOUT_MS,
+        maxTokens: 400,
+      });
+      const deepseekMs = Date.now() - tAiStart;
 
-[For Method 2 - Structured Direct Mapping]:
-- "costedPrivilege": "${privilegeName}" (The current privilege being analyzed, MUST BE A STRING).
-- "costedPrivilegeCosted": "Yes" (The current privilege requires a paid license).
-- "alternatePrivilege": The real Oracle code of the closest functionally suitable lower-cost, view-only, or self-service alternative privilege (preferred) or duty role candidate. Do NOT return "None" merely because you cannot verify its license status — return the best known candidate so our system can verify it. Return "None" only if you genuinely know no real Oracle alternative (never invent fake codes) (MUST BE A STRING).
-- "alternatePrivilegeObjectType": "PRIVILEGE" if it is a functional privilege, "ROLE" if it is a duty/job/abstract role, or "UNKNOWN" if unsure (MUST BE A STRING).
-- "alternatePrivilegeCosted": "Unknown" (verification is performed separately; do not assume it is free).
-- "impact": The specific functional impact on the user if replaced. CRITICAL: If the impact is merely a generic or obvious statement (such as "The user will lose access to this feature" or "Users cannot perform this task"), return an empty string "" instead. Only output text if there is a concrete, valuable functional distinction or edge case to highlight.
+      const tParseStart = Date.now();
+      const rawContent = String(aiResp.content || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+      const parsedRaw = JSON.parse(rawContent);
+      const parsed = normalizeAiInsightResponse(parsedRaw, privilegeName, serviceName, cachedPrivilegesConfig);
+      parsed.usage = aiResp.usage;
+      const parseNormalizeMs = Date.now() - tParseStart;
+      const totalMs = Date.now() - tStart;
 
-Output ONLY valid JSON where EVERY value is a simple string without any markdown code fences.`;
+      parsed.timings = { totalMs, prepMs, deepseekMs, parseNormalizeMs };
+      setAiInsightCache(cacheKey, parsed);
+      console.log(`🤖 [AI Insight] priv=${privilegeName} model=${selectedModel} cache=MISS total=${totalMs}ms prep=${prepMs}ms deepseek=${deepseekMs}ms parseNormalize=${parseNormalizeMs}ms tokens=${aiResp.usage?.total_tokens || 0}`);
+      return parsed;
+    })();
 
-    const aiResp = await generateAIContent(selectedModel, systemPrompt, null, 0.2, true);
-    const parsedRaw = JSON.parse(aiResp.content);
-    const parsed = normalizeAiInsightResponse(parsedRaw, privilegeName, serviceName, cachedPrivilegesConfig);
+    if (!forceRefresh) aiInsightInFlight.set(cacheKey, workPromise);
+    let result;
+    try {
+      result = await workPromise;
+    } finally {
+      if (!forceRefresh && aiInsightInFlight.get(cacheKey) === workPromise) {
+        aiInsightInFlight.delete(cacheKey);
+      }
+    }
 
-    // Include token usage
-    parsed.usage = aiResp.usage;
-
-    return res.json(parsed);
+    return res.json({ ...result, cached: false, coalesced: false });
   } catch (err) {
-    return res.status(500).json({ error: err.message || 'Internal server error' });
+    const totalMs = Date.now() - tStart;
+    const status = err?.code === 'DEEPSEEK_TIMEOUT' ? 504 : (err?.status || 500);
+    console.warn(`⚠️ [AI Insight] priv=${privilegeName} model=${selectedModel} status=${status} total=${totalMs}ms error=${err.message}`);
+    return res.status(status).json({ error: err.message || 'Internal server error', code: err?.code || 'AI_INSIGHT_ERROR' });
   }
 })
 
@@ -1844,6 +1982,7 @@ app.post('/api/settings/privileges', async (req, res) => {
 
     await s3.send(command);
     cachedPrivilegesConfig = configData;
+    invalidateAiInsightCache();
     console.log(`✅ Configuration saved to S3: ${CONFIG_S3_KEY}`);
     return res.json({ success: true });
   } catch (err) {
@@ -1874,6 +2013,7 @@ app.delete('/api/settings/privileges', async (req, res) => {
   try {
     await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: CONFIG_S3_KEY }));
     cachedPrivilegesConfig = null;
+    invalidateAiInsightCache();
     console.log(`🗑️ Deleted configuration from S3: ${CONFIG_S3_KEY}`);
     return res.json({ success: true });
   } catch (err) {
@@ -3276,5 +3416,6 @@ app.isNoneAlternativeValue = isNoneAlternativeValue;
 app.findExplicitFreeCatalogAlternative = findExplicitFreeCatalogAlternative;
 app.classifyAlternativePrivilege = classifyAlternativePrivilege;
 app.normalizeAiInsightResponse = normalizeAiInsightResponse;
+app.invalidateAiInsightCache = invalidateAiInsightCache;
 
 module.exports = app;
