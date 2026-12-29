@@ -2,8 +2,9 @@ import { useState } from 'react'
 import { ArrowRight, Loader2, AlertCircle } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useFiles } from '../context/FileContext'
+import { API_BASE_URL } from '../config/api'
 
-const SERVER_URL = 'http://localhost:3001'
+const SERVER_URL = API_BASE_URL
 
 interface AnalyzeButtonProps {
   uploadedCount: number
@@ -12,6 +13,7 @@ interface AnalyzeButtonProps {
 export default function AnalyzeButton({ uploadedCount }: AnalyzeButtonProps) {
   const [processing, setProcessing] = useState(false)
   const [error, setError]           = useState<string | null>(null)
+  const [cachedProcessedAt, setCachedProcessedAt] = useState<string | null>(null)
   const navigate   = useNavigate()
   const { s3Keys } = useFiles()
 
@@ -25,6 +27,7 @@ export default function AnalyzeButton({ uploadedCount }: AnalyzeButtonProps) {
     if (!isEnabled || !xlsxKey) return
     setProcessing(true)
     setError(null)
+    setCachedProcessedAt(null)
 
     try {
       const resp = await fetch(`${SERVER_URL}/api/process`, {
@@ -41,15 +44,14 @@ export default function AnalyzeButton({ uploadedCount }: AnalyzeButtonProps) {
       setProcessing(false)
       navigate('/results')
     } catch (err: unknown) {
-      // Resilience check: if server completed analysis and cache is ready, navigate directly to results
+      // NEVER silently navigate to stale cached results on processing failure.
+      // Surface the real failure and optionally let the user open previous cached results explicitly.
       try {
         const checkResp = await fetch(`${SERVER_URL}/api/analysis-results`)
         if (checkResp.ok) {
           const checkData = await checkResp.json()
           if (checkData?.services?.length > 0) {
-            setProcessing(false)
-            navigate('/results')
-            return
+            setCachedProcessedAt(checkData.processedAt || 'unknown time')
           }
         }
       } catch {
@@ -124,10 +126,27 @@ export default function AnalyzeButton({ uploadedCount }: AnalyzeButtonProps) {
       )}
 
       {error && (
-        <div className="flex items-start gap-2 px-4 py-3 rounded-xl max-w-sm text-xs animate-fade-in-up"
+        <div className="flex flex-col gap-2 px-4 py-3 rounded-xl max-w-sm text-xs animate-fade-in-up"
           style={{ background: 'var(--rb, #FDEBEA)', color: 'var(--rt, #B3261E)', border: '1px solid var(--line, #E1E6EE)' }}>
-          <AlertCircle size={14} className="flex-shrink-0 mt-0.5" />
-          <span>{error}</span>
+          <div className="flex items-start gap-2">
+            <AlertCircle size={14} className="flex-shrink-0 mt-0.5" />
+            <span><strong>Analysis failed:</strong> {error}</span>
+          </div>
+          {cachedProcessedAt && (
+            <div className="pt-2 border-t border-red-200/80 flex flex-col gap-1.5">
+              <span className="text-[11px] text-amber-900">
+                Previous cached results are available from{' '}
+                <strong>{Number.isNaN(Date.parse(cachedProcessedAt)) ? cachedProcessedAt : new Date(cachedProcessedAt).toLocaleString()}</strong>.
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate('/results')}
+                className="self-start px-2.5 py-1 rounded-md text-[11px] font-bold bg-white border border-amber-400 text-amber-900 hover:bg-amber-50 cursor-pointer"
+              >
+                View previous cached results
+              </button>
+            </div>
+          )}
         </div>
       )}
 

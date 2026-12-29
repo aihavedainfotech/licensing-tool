@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { API_BASE_URL } from '../config/api'
 import { useNavigate } from 'react-router-dom'
 import { 
   ShieldAlert, 
@@ -67,7 +68,7 @@ interface ConflictStats {
   generatedAt: string
 }
 
-const SERVER_URL = 'http://localhost:3001'
+const SERVER_URL = API_BASE_URL
 const PAGE_SIZE = 10
 
 export default function FunctionalConflictsPage() {
@@ -77,7 +78,8 @@ export default function FunctionalConflictsPage() {
   const [conflicts, setConflicts] = useState<FunctionalConflictRecord[]>([])
   const [stats, setStats] = useState<ConflictStats | null>(null)
   const [dataSource, setDataSource] = useState<string>('')
-  const [instanceHost, setInstanceHost] = useState<string>('fa-eubg-test-saasfademo1.ds-fa.oraclepdemos.com')
+  const [instanceHost, setInstanceHost] = useState<string>('')
+  const [connectionStatus, setConnectionStatus] = useState<'not_configured' | 'configured' | 'verified' | 'failed'>('not_configured')
   const [error, setError] = useState<string | null>(null)
 
   // Filters
@@ -95,6 +97,20 @@ export default function FunctionalConflictsPage() {
   const [activeBotConflict, setActiveBotConflict] = useState<FunctionalConflictRecord | null>(null)
 
   useEffect(() => {
+    fetch(`${SERVER_URL}/api/sod/config`)
+      .then(res => res.ok ? res.json() : null)
+      .then(cfg => {
+        if (cfg?.configured && cfg?.host) {
+          setInstanceHost(cfg.host)
+          setConnectionStatus(prev => (prev === 'verified' ? 'verified' : 'configured'))
+        } else {
+          setInstanceHost('')
+          setConnectionStatus('not_configured')
+        }
+      })
+      .catch(() => {
+        setConnectionStatus(prev => (prev === 'verified' ? 'verified' : 'failed'))
+      })
     handleFetchConflicts()
   }, [])
 
@@ -121,12 +137,14 @@ export default function FunctionalConflictsPage() {
         totalUsersScanned: result.totalUsersScanned || 0,
         generatedAt: result.generatedAt || new Date().toISOString()
       })
-      setDataSource(result.source || 'oracle_demo_instance')
+      setDataSource(result.source || 'oracle_instance')
       if (result.instance?.host) setInstanceHost(result.instance.host)
+      setConnectionStatus('verified')
       setDataLoaded(true)
       setCurrentPage(1)
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to query Oracle Demo instance'
+      const msg = err instanceof Error ? err.message : 'Failed to query configured Oracle instance'
+      setConnectionStatus('failed')
       setError(msg)
     } finally {
       setLoading(false)
@@ -252,12 +270,24 @@ export default function FunctionalConflictsPage() {
             <span style={{ color: 'var(--theme-text-main, var(--ink, #0F1B2D))' }}>Functional Conflicts & SoD Violations</span>
           </div>
 
-          {/* Demo Instance Connected Badge */}
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-semibold shadow-xs" style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', color: '#15803d' }}>
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <Server size={13} />
-            <span>Connected: <strong>{instanceHost}</strong>{dataSource ? ` • ${dataSource.replace(/_/g, ' ')}` : ''}</span>
-          </div>
+          {/* Honest Oracle Connection Status Badge */}
+          {(() => {
+            const badgeStyle = connectionStatus === 'verified'
+              ? { bg: '#f0fdf4', border: '#bbf7d0', color: '#15803d', dot: 'bg-emerald-500', label: 'Connection verified' }
+              : connectionStatus === 'failed'
+              ? { bg: '#fef2f2', border: '#fecaca', color: '#b91c1c', dot: 'bg-red-500', label: 'Connection failed' }
+              : connectionStatus === 'configured'
+              ? { bg: '#eff6ff', border: '#bfdbfe', color: '#1d4ed8', dot: 'bg-blue-500', label: 'Credentials configured (unverified)' }
+              : { bg: '#fffbeb', border: '#fde68a', color: '#92400e', dot: 'bg-amber-500', label: 'Oracle not configured' }
+            return (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] font-semibold shadow-xs"
+                style={{ background: badgeStyle.bg, border: `1px solid ${badgeStyle.border}`, color: badgeStyle.color }}>
+                <span className={`w-2 h-2 rounded-full ${badgeStyle.dot}`} />
+                <Server size={13} />
+                <span>{badgeStyle.label}{instanceHost ? ': ' : ''}{instanceHost ? <strong>{instanceHost}</strong> : null}{dataSource ? ` • ${dataSource.replace(/_/g, ' ')}` : ''}</span>
+              </div>
+            )
+          })()}
         </div>
 
         {/* Page Hero Header */}

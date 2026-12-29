@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Info, CheckCircle2, UploadCloud, Trash2, Save, FileText, Loader2, AlertCircle, Settings, BookOpen, ShieldCheck, Cpu, Database, Eye, EyeOff, Wifi, WifiOff } from 'lucide-react';
 import Sidebar from '../components/Sidebar';
+import { apiUrl } from '../config/api';
 
 interface PrivilegeConfig {
   service_code: string;
@@ -51,7 +52,7 @@ export default function ConfigUploadPage() {
 
   useEffect(() => {
     // Load existing config on mount
-    fetch('http://localhost:3001/api/settings/privileges')
+    fetch(apiUrl('/api/settings/privileges'))
       .then(res => {
         if (res.ok) return res.json();
         throw new Error('Config not found');
@@ -68,14 +69,14 @@ export default function ConfigUploadPage() {
       });
 
     // Load Oracle credentials from backend
-    fetch('http://localhost:3001/api/settings/oracle-credentials')
+    fetch(apiUrl('/api/settings/oracle-credentials'))
       .then(res => res.ok ? res.json() : null)
       .then(data => {
         if (data && data.host) {
           setOracleHost(data.host || '');
           setOracleUsername(data.username || '');
-          setOraclePassword(data.password || '');
-          setOracleCredsSaved(true);
+          setOraclePassword(''); // Backend never returns plaintext passwords
+          setOracleCredsSaved(Boolean(data.configured || data.hasPassword));
         }
       })
       .catch(() => {});
@@ -86,7 +87,7 @@ export default function ConfigUploadPage() {
     setModelSuggest(localStorage.getItem('modelSuggest') || 'deepseek-chat');
 
     // Load account balance
-    fetch('http://localhost:3001/api/settings/balance')
+    fetch(apiUrl('/api/settings/balance'))
       .then(res => res.ok ? res.json() : null)
       .then(data => {
         if (data && data.is_available) setAccountBalance(data);
@@ -94,7 +95,7 @@ export default function ConfigUploadPage() {
       .catch(() => {});
 
     // Load cost sheet status
-    fetch('http://localhost:3001/api/settings/costsheet')
+    fetch(apiUrl('/api/settings/costsheet'))
       .then(res => {
         if (res.ok) {
           res.json().then(data => setExistingCostSheet(data.exists));
@@ -129,7 +130,7 @@ export default function ConfigUploadPage() {
     formData.append('model', modelExtract);
 
     try {
-      const response = await fetch('http://localhost:3001/api/settings/costsheet/extract', {
+      const response = await fetch(apiUrl('/api/settings/costsheet/extract'), {
         method: 'POST',
         body: formData,
       });
@@ -146,7 +147,7 @@ export default function ConfigUploadPage() {
 
       const pollTimer = setInterval(async () => {
         try {
-          const statusRes = await fetch(`http://localhost:3001/api/settings/costsheet/extract/status/${jobId}`);
+          const statusRes = await fetch(apiUrl(`/api/settings/costsheet/extract/status/${jobId}`));
           if (!statusRes.ok) throw new Error('Failed to fetch job status');
           
           const job = await statusRes.json();
@@ -185,7 +186,7 @@ export default function ConfigUploadPage() {
     if (!extractedCostData) return;
     setIsUploadingCostSheet(true);
     try {
-      const response = await fetch('http://localhost:3001/api/settings/costsheet/save', {
+      const response = await fetch(apiUrl('/api/settings/costsheet/save'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(extractedCostData),
@@ -208,7 +209,7 @@ export default function ConfigUploadPage() {
     if (!window.confirm('Are you sure you want to delete the Cost Sheet configuration?')) return;
     setIsDeletingCostSheet(true);
     try {
-      const response = await fetch('http://localhost:3001/api/settings/costsheet', { method: 'DELETE' });
+      const response = await fetch(apiUrl('/api/settings/costsheet'), { method: 'DELETE' });
       if (!response.ok) throw new Error('Delete failed');
       setExistingCostSheet(false);
       showToast('Cost Sheet config deleted successfully');
@@ -228,7 +229,7 @@ export default function ConfigUploadPage() {
     formData.append('model', modelExtract);
 
     try {
-      const response = await fetch('http://localhost:3001/api/settings/privileges/extract', {
+      const response = await fetch(apiUrl('/api/settings/privileges/extract'), {
         method: 'POST',
         body: formData,
       });
@@ -245,7 +246,7 @@ export default function ConfigUploadPage() {
 
       const pollTimer = setInterval(async () => {
         try {
-          const statusRes = await fetch(`http://localhost:3001/api/settings/privileges/extract/status/${jobId}`);
+          const statusRes = await fetch(apiUrl(`/api/settings/privileges/extract/status/${jobId}`));
           if (!statusRes.ok) throw new Error('Failed to fetch job status');
           
           const job = await statusRes.json();
@@ -286,7 +287,7 @@ export default function ConfigUploadPage() {
 
     setIsSaving(true);
     try {
-      const response = await fetch('http://localhost:3001/api/settings/privileges', {
+      const response = await fetch(apiUrl('/api/settings/privileges'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(extractedData),
@@ -312,7 +313,7 @@ export default function ConfigUploadPage() {
 
     setIsDeleting(true);
     try {
-      const response = await fetch('http://localhost:3001/api/settings/privileges', {
+      const response = await fetch(apiUrl('/api/settings/privileges'), {
         method: 'DELETE',
       });
 
@@ -452,7 +453,7 @@ export default function ConfigUploadPage() {
                     type={showPassword ? 'text' : 'password'}
                     value={oraclePassword}
                     onChange={e => setOraclePassword(e.target.value)}
-                    placeholder="••••••••••••"
+                    placeholder={oracleCredsSaved ? "•••••••• (saved on server — leave blank to keep)" : "••••••••••••"}
                     className="w-full border border-slate-200 rounded-xl px-4 py-3 pr-10 text-sm bg-slate-50 focus:border-blue-500 focus:ring-2 focus:ring-blue-100 outline-none transition"
                   />
                   <button
@@ -470,14 +471,14 @@ export default function ConfigUploadPage() {
                 {/* Test Connection */}
                 <button
                   onClick={async () => {
-                    if (!oracleHost || !oracleUsername || !oraclePassword) {
+                    if (!oracleHost || !oracleUsername || (!oraclePassword && !oracleCredsSaved)) {
                       setOracleTestResult({ ok: false, message: 'Please fill in all fields before testing.' });
                       return;
                     }
                     setOracleTesting(true);
                     setOracleTestResult(null);
                     try {
-                      const res = await fetch('http://localhost:3001/api/settings/oracle-credentials/test', {
+                      const res = await fetch(apiUrl('/api/settings/oracle-credentials/test'), {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ host: oracleHost, username: oracleUsername, password: oraclePassword })
@@ -503,13 +504,13 @@ export default function ConfigUploadPage() {
                 {/* Save Credentials */}
                 <button
                   onClick={async () => {
-                    if (!oracleHost || !oracleUsername || !oraclePassword) {
+                    if (!oracleHost || !oracleUsername || (!oraclePassword && !oracleCredsSaved)) {
                       showToast('Please fill in all fields.', 'error');
                       return;
                     }
                     setOracleSaving(true);
                     try {
-                      const res = await fetch('http://localhost:3001/api/settings/oracle-credentials', {
+                      const res = await fetch(apiUrl('/api/settings/oracle-credentials'), {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ host: oracleHost, username: oracleUsername, password: oraclePassword })
@@ -535,7 +536,7 @@ export default function ConfigUploadPage() {
                   <button
                     onClick={async () => {
                       if (!window.confirm('Remove saved Oracle credentials?')) return;
-                      await fetch('http://localhost:3001/api/settings/oracle-credentials', { method: 'DELETE' });
+                      await fetch(apiUrl('/api/settings/oracle-credentials'), { method: 'DELETE' });
                       setOracleHost(''); setOracleUsername(''); setOraclePassword('');
                       setOracleCredsSaved(false); setOracleTestResult(null);
                       showToast('Oracle credentials removed.');

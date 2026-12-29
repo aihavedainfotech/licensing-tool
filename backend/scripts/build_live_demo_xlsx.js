@@ -106,7 +106,7 @@ async function main() {
     const userHash = String(r.USER_LOGIN_HASH || '').trim();
     if (!userLogin || (!roleCode && !roleName)) continue;
 
-    const entry = { userLogin, userHash, roleName: roleName || roleCode };
+    const entry = { userLogin, userHash, roleName: roleName || roleCode, roleCode };
     if (roleCode) {
       if (!usersByRoleCode.has(roleCode)) usersByRoleCode.set(roleCode, []);
       usersByRoleCode.get(roleCode).push(entry);
@@ -126,8 +126,18 @@ async function main() {
   for (const r of privRoleRows) {
     const privCode = String(r.PRIVILEGE || r.PRIVILEGE_CODE || '').trim();
     const privName = String(r.PRIVILEGE_NAME || privCode).trim();
+    const roleId = String(r.ROLE_ID || '').trim();
     const roleCode = String(r.ROLE_CODE || '').trim();
     const roleName = String(r.ROLE_NAME || '').trim();
+    const roleType = String(r.ROLE_TYPE || '').trim();
+    const roleCategory = String(r.ROLE_CATEGORY || '').trim();
+    const relationshipType = String(r.RELATIONSHIP_TYPE || '').trim();
+    const assignedRoleId = String(r.ASSIGNED_ROLE_ID || '').trim();
+    const assignedRoleCode = String(r.ASSIGNED_ROLE_CODE || roleCode).trim();
+    const assignedRoleName = String(r.ASSIGNED_ROLE_NAME || roleName).trim();
+    const effectiveRoleType = String(r.EFFECTIVE_ROLE_TYPE || roleType).trim();
+    const hierarchyPath = String(r.HIERARCHY_PATH || roleCode).trim();
+    const cycleDetected = String(r.CYCLE_DETECTED || 'N').trim();
     if (!privCode) continue;
 
     const costMatches = costedPrivMap.get(privCode);
@@ -139,10 +149,13 @@ async function main() {
       serviceLabel: `${privCode.includes('_') ? privCode.split('_')[0] : 'CORE'} - ${privName}`,
     }];
 
-    const matchedUsers = (roleCode && usersByRoleCode.get(roleCode)) || (roleName && usersByRoleName.get(roleName)) || [];
+    const lookupCode = assignedRoleCode || roleCode;
+    const lookupName = assignedRoleName || roleName;
+    const matchedUsers = (lookupCode && usersByRoleCode.get(lookupCode)) || (lookupName && usersByRoleName.get(lookupName)) || [];
     for (const u of matchedUsers) {
       for (const svc of svcEntries) {
-        const dedupKey = `${svc.sku}|${svc.service}|${u.userLogin}|${privCode}|${u.roleName}`;
+        const finalRoleCode = roleCode || u.roleCode || '';
+        const dedupKey = `${svc.sku}|${svc.service}|${u.userLogin}|${privCode}|${finalRoleCode || u.roleName}|${hierarchyPath}`;
         if (seen.has(dedupKey)) continue;
         seen.add(dedupKey);
         outputRows.push({
@@ -150,9 +163,23 @@ async function main() {
           SERVICE: svc.service,
           SERVICE_LABEL: svc.serviceLabel,
           USER_LOGIN: u.userLogin,
+          EMPLOYEE_LOGIN: u.userLogin,
           USER_LOGIN_HASH: u.userHash,
           PRIVILEGE: privCode,
-          ROLE_NAME: u.roleName,
+          PRIVILEGE_CODE: privCode,
+          PRIVILEGE_NAME: privName,
+          ROLE_ID: roleId,
+          ROLE_CODE: finalRoleCode,
+          ROLE_NAME: roleName || u.roleName,
+          ROLE_TYPE: roleType,
+          ROLE_CATEGORY: roleCategory,
+          RELATIONSHIP_TYPE: relationshipType,
+          ASSIGNED_ROLE_ID: assignedRoleId,
+          ASSIGNED_ROLE_CODE: assignedRoleCode || u.roleCode || finalRoleCode,
+          ASSIGNED_ROLE_NAME: assignedRoleName || u.roleName,
+          EFFECTIVE_ROLE_TYPE: effectiveRoleType,
+          HIERARCHY_PATH: hierarchyPath || finalRoleCode,
+          CYCLE_DETECTED: cycleDetected,
         });
       }
     }

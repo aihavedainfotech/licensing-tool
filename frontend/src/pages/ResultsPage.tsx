@@ -13,6 +13,7 @@ import RemediationModal from '../components/RemediationModal'
 import HierarchyRemediationModal from '../components/HierarchyRemediationModal'
 import type { Service, Privilege, Role, Employee, ParseResult } from '../types'
 import { useTemplate } from '../context/TemplateContext'
+import { apiUrl } from '../config/api'
 
 /* ─── Utilities ──────────────────────────────────────── */
 function fmtNum(n: number) {
@@ -120,26 +121,73 @@ function EmptyScreen({ onGoBack, onRetry }: { onGoBack: () => void; onRetry?: ()
   )
 }
 
+interface AltPrivMeta {
+  code: string
+  verificationStatus?: 'VERIFIED_FREE' | 'VERIFIED_COSTED' | 'UNVERIFIED' | 'ROLE_NOT_PRIVILEGE' | 'NONE'
+  verificationReason?: string
+  objectType?: 'PRIVILEGE' | 'ROLE' | 'UNKNOWN' | 'NONE'
+  candidateSource?: 'AI' | 'CATALOG' | 'NONE'
+}
+
 /* ─── AI Insight ──────────────────────────────────────── */
-function AIInsightPanel({ privilege, service, onRemediate }: { privilege: Privilege; service: Service; onRemediate?: () => void }) {
+function AIInsightPanel({ privilege, service, onRemediate, onRecommendedAlternative }: { privilege: Privilege; service: Service; onRemediate?: () => void; onRecommendedAlternative?: (alt: AltPrivMeta) => void }) {
   const [insight, setInsight] = useState<any>(null)
   const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [retryTick, setRetryTick] = useState(0)
 
   useEffect(() => {
     let cancelled = false
     setInsight(null)
+    setError(null)
     setLoading(true)
     const model = localStorage.getItem('modelSuggest') || 'deepseek'
-    fetch('http://localhost:3001/api/ai-insight', {
+    fetch(apiUrl('/api/ai-insight'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ privilegeName: privilege.name, serviceName: service.name, model }),
     })
-      .then(r => r.json())
-      .then(d => { if (!cancelled) { setInsight(d); setLoading(false) } })
-      .catch(() => { if (!cancelled) setLoading(false) })
+      .then(async r => {
+        const d = await r.json().catch(() => ({}))
+        if (!r.ok) {
+          throw new Error(d?.error || `AI insight request failed (HTTP ${r.status})`)
+        }
+        return d
+      })
+      .then(d => {
+        if (!cancelled) {
+          if (!d || !d.explanation) {
+            setError(d?.error || 'AI service returned an incomplete response. Please try again.')
+            setLoading(false)
+            return
+          }
+          setInsight(d)
+          setLoading(false)
+          if (onRecommendedAlternative && d?.alternatePrivilege) {
+            const altCode = String(d.alternatePrivilege).trim()
+            if (altCode && altCode.toLowerCase() !== 'none') {
+              const objType = d.alternatePrivilegeObjectType || 'UNKNOWN'
+              const vStatus = d.alternatePrivilegeVerificationStatus || (objType === 'ROLE' ? 'ROLE_NOT_PRIVILEGE' : 'UNVERIFIED')
+              onRecommendedAlternative({
+                code: altCode,
+                verificationStatus: vStatus,
+                verificationReason: d.alternatePrivilegeVerificationReason || 'Not yet verified against Oracle or licensing catalog.',
+                objectType: objType,
+                candidateSource: d.candidateSource || 'AI',
+              })
+            }
+          }
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : 'Unable to reach AI Insights service.'
+          setError(msg)
+          setLoading(false)
+        }
+      })
     return () => { cancelled = true }
-  }, [privilege.id])
+  }, [privilege.id, retryTick])
 
   function renderText(t: string) {
     if (!t) return null
@@ -186,7 +234,25 @@ function AIInsightPanel({ privilege, service, onRemediate }: { privilege: Privil
             <Loader2 size={14} className="animate-spin" /> Analysing…
           </div>
         )}
-        {!loading && !insight && (
+        {!loading && error && (
+          <div className="p-3 rounded-lg border border-red-200 bg-red-50 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle size={14} className="text-red-600 shrink-0 mt-0.5" />
+              <div className="text-xs text-red-800">
+                <p className="font-bold">AI Insights unavailable</p>
+                <p className="mt-0.5 break-words">{error}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRetryTick(t => t + 1)}
+              className="px-2.5 py-1 rounded-md text-[11px] font-bold bg-white border border-red-300 text-red-700 hover:bg-red-100 shrink-0 flex items-center gap-1"
+            >
+              <RefreshCw size={11} /> Retry
+            </button>
+          </div>
+        )}
+        {!loading && !error && !insight && (
           <p className="text-xs" style={{ color: 'var(--theme-text-muted)' }}>No AI data available.</p>
         )}
         {insight?.explanation && (
@@ -242,20 +308,78 @@ function AIInsightPanel({ privilege, service, onRemediate }: { privilege: Privil
                     </span>
                   </div>
 
-                  {/* Alternate Free Privilege */}
-                  <div className="p-2.5 rounded-md border flex items-center justify-between gap-3 bg-emerald-50/60 border-emerald-200">
-                    <div className="min-w-0">
-                      <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider block">
-                        Alternate Privilege (Replacement)
-                      </span>
-                      <span className="font-mono font-bold text-emerald-900 text-xs truncate block" title={insight.alternatePrivilege || 'None'}>
-                        {insight.alternatePrivilege || 'Free / Lower-Cost Duty Role'}
-                      </span>
-                    </div>
-                    <span className="px-2.5 py-1 rounded text-[10px] font-bold bg-emerald-600 text-white shadow-sm shrink-0">
-                      Costed: No (Free)
-                    </span>
-                  </div>
+                  {/* Alternate Candidate (Recommendation separated from verification) */}
+                  {(() => {
+                    const altCode = String(insight.alternatePrivilege || '').trim()
+                    const hasAlt = Boolean(altCode && altCode.toLowerCase() !== 'none')
+                    const objType = String(insight.alternatePrivilegeObjectType || 'UNKNOWN').toUpperCase()
+                    const rawVStatus = String(insight.alternatePrivilegeVerificationStatus || (hasAlt ? (objType === 'ROLE' ? 'ROLE_NOT_PRIVILEGE' : 'UNVERIFIED') : 'NONE')).toUpperCase()
+                    const vStatus = hasAlt && rawVStatus === 'UNVERIFIED' && objType === 'ROLE' ? 'ROLE_NOT_PRIVILEGE' : rawVStatus
+                    const boxCls = vStatus === 'VERIFIED_FREE'
+                      ? 'bg-emerald-50/60 border-emerald-200'
+                      : vStatus === 'VERIFIED_COSTED'
+                      ? 'bg-red-50/60 border-red-200'
+                      : vStatus === 'ROLE_NOT_PRIVILEGE'
+                      ? 'bg-orange-50/70 border-orange-300'
+                      : vStatus === 'NONE'
+                      ? 'bg-slate-50 border-slate-200'
+                      : 'bg-amber-50/70 border-amber-300'
+                    const badgeCls = vStatus === 'VERIFIED_FREE'
+                      ? 'bg-emerald-600 text-white'
+                      : vStatus === 'VERIFIED_COSTED'
+                      ? 'bg-red-600 text-white'
+                      : vStatus === 'ROLE_NOT_PRIVILEGE'
+                      ? 'bg-orange-600 text-white'
+                      : vStatus === 'NONE'
+                      ? 'bg-slate-500 text-white'
+                      : 'bg-amber-600 text-white'
+                    const badgeLabel = vStatus === 'VERIFIED_FREE'
+                      ? 'Verified Free'
+                      : vStatus === 'VERIFIED_COSTED'
+                      ? 'Verified Costed'
+                      : vStatus === 'ROLE_NOT_PRIVILEGE'
+                      ? 'Role, not a privilege'
+                      : vStatus === 'NONE'
+                      ? 'No alternative found'
+                      : 'Unverified — Check Oracle'
+                    const labelColor = vStatus === 'VERIFIED_FREE'
+                      ? 'text-emerald-700'
+                      : vStatus === 'VERIFIED_COSTED'
+                      ? 'text-red-700'
+                      : vStatus === 'ROLE_NOT_PRIVILEGE'
+                      ? 'text-orange-800'
+                      : vStatus === 'NONE'
+                      ? 'text-slate-600'
+                      : 'text-amber-800'
+                    const typePill = objType === 'ROLE' ? 'Role' : (objType === 'PRIVILEGE' ? 'Privilege' : 'Type Unverified')
+                    return (
+                      <div className={`p-2.5 rounded-md border flex items-center justify-between gap-3 ${boxCls}`}>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`text-[10px] font-bold uppercase tracking-wider block ${labelColor}`}>
+                              Alternate Candidate (Replacement)
+                            </span>
+                            {hasAlt && (
+                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-white/80 border border-current/20 text-slate-700">
+                                {typePill}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono font-bold text-slate-900 text-xs truncate block" title={altCode || 'None'}>
+                            {hasAlt ? altCode : 'No alternative found'}
+                          </span>
+                          {insight.alternatePrivilegeVerificationReason && (
+                            <span className="text-[10px] text-slate-600 block mt-0.5">
+                              {insight.alternatePrivilegeVerificationReason}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`px-2.5 py-1 rounded text-[10px] font-bold shadow-sm shrink-0 ${badgeCls}`}>
+                          {badgeLabel}
+                        </span>
+                      </div>
+                    )
+                  })()}
 
                   {/* Remediate Action Button */}
                   {onRemediate && (
@@ -516,12 +640,13 @@ function PrivilegesGrid({ privileges, service, onSelect }: {
 }
 
 /* ─── Roles Grid + AI ─────────────────────────────────── */
-function RolesAndAI({ roles, privilege, service, onSelect, onRemediateRole }: {
+function RolesAndAI({ roles, privilege, service, onSelect, onRemediateRole, onRecommendedAlternative }: {
   roles: Role[]
   privilege: Privilege
   service: Service
   onSelect: (r: Role) => void
   onRemediateRole?: (role: Role) => void
+  onRecommendedAlternative?: (alt: AltPrivMeta) => void
 }) {
   return (
     <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-4">
@@ -547,7 +672,7 @@ function RolesAndAI({ roles, privilege, service, onSelect, onRemediateRole }: {
           {roles.map(role => {
             const pct = role.licenseTotal > 0 ? Math.round((role.licenseUsed / role.licenseTotal) * 100) : 0
             const isHot = pct >= 95
-            const isRemediated = role.isRemediated || role.name.startsWith('XX_')
+            const isRemediated = Boolean(role.isRemediated)
             return (
               <button key={role.id} onClick={() => onSelect(role)}
                 className={`text-left rounded-xl border p-3.5 transition-all hover:shadow-md hover:-translate-y-0.5 group overflow-hidden flex flex-col justify-between ${
@@ -580,11 +705,6 @@ function RolesAndAI({ roles, privilege, service, onSelect, onRemediateRole }: {
                     title={role.name}>
                     {role.name}
                   </p>
-                  {role.originalRoleName && (
-                    <p className="text-[10px] text-gray-500 mb-2 truncate">
-                      (reassigned from: <span className="line-through">{role.originalRoleName}</span>)
-                    </p>
-                  )}
                 </div>
                 <div className="w-full mt-auto">
                   <UsageBar used={role.licenseUsed} total={role.licenseTotal} color={isRemediated ? '#10b981' : service.color} />
@@ -601,6 +721,7 @@ function RolesAndAI({ roles, privilege, service, onSelect, onRemediateRole }: {
         privilege={privilege}
         service={service}
         onRemediate={() => onRemediateRole && onRemediateRole(roles[0])}
+        onRecommendedAlternative={onRecommendedAlternative}
       />
     </div>
   )
@@ -615,7 +736,7 @@ function EmployeesPanel({ employees, role, service: _service, onRemediateEmploye
   onRemediateEmployee?: (emp: Employee) => void
   onHierarchyRemediate?: (emp: Employee) => void
 }) {
-  const isRemediated = role.isRemediated || role.name.startsWith('XX_') || employees.some(e => e.isRemediated)
+  const isRemediated = Boolean(role.isRemediated) || employees.some(e => e.isRemediated)
 
   return (
     <div className="flex-1 overflow-y-auto p-4">
@@ -685,7 +806,7 @@ function EmployeesPanel({ employees, role, service: _service, onRemediateEmploye
               const { Icon: StatusIcon } = sc
               const grad = AVATAR_PALETTE[idx % AVATAR_PALETTE.length]
               const empRoleName = emp.assignedRole || role.name
-              const isEmpRemediated = emp.isRemediated || role.isRemediated || empRoleName.startsWith('XX_')
+              const isEmpRemediated = Boolean(emp.isRemediated || role.isRemediated)
               return (
                 <tr key={emp.id}
                   className="border-b transition-colors hover:opacity-80"
@@ -771,7 +892,7 @@ export default function ResultsPage() {
   const loadResults = async () => {
     setStatus('loading')
     try {
-      const res = await fetch('http://localhost:3001/api/analysis-results')
+      const res = await fetch(apiUrl('/api/analysis-results'))
       if (!res.ok) throw new Error('Not ready')
       const data = await res.json()
       if (data?.services?.length > 0) {
@@ -808,40 +929,83 @@ export default function ResultsPage() {
     isOpen: boolean
     serviceName: string
     targetRoleName: string
+    targetRoleCode: string
+    targetRoleType: string
+    hierarchyRows: Role['hierarchyRows']
     targetUsername: string
-    costlyPrivileges: Array<{ privilegeName: string; freeAlternative: string; parentServiceName: string }>
+    costlyPrivileges: Array<{ privilegeName: string; privilegeCode: string; freeAlternative: string; parentServiceName: string }>
   } | null>(null)
 
+  function inferSuggestedAltPriv(privCode: string) {
+    const p = (privCode || '').toUpperCase()
+    if (p.includes('TIME_WORK_AREA') || p.includes('HWM')) return 'View Time Work Area'
+    if (p.includes('ORDER') || p.includes('FOM')) return 'View Orders'
+    if (p.includes('INVOICE') || p.includes('PAYABLE')) return 'View Payables Invoices'
+    if (p.includes('INVENTORY') || p.includes('INV_')) return 'View On-Hand Quantity'
+    if (p.includes('PURCHASE') || p.includes('PO_')) return 'View Purchase Orders'
+    return `${privCode.split('_MANAGE_')[0]}_VIEW${privCode.includes('_PRIV') ? '_PRIV' : ''}`
+  }
+
   function openHierarchyRemediation(emp?: Employee, roleOverride?: Role) {
-    const sName   = selSvc?.name || 'Oracle Fusion Time and Labor Cloud Service'
+    const sName   = selSvc?.name || ''
     const r       = roleOverride || selRole || selPriv?.roles?.[0]
-    const rName   = r?.name || 'OTL Administrator US'
+    const rName   = r?.originalRoleName || r?.name || ''
+    const rCode   = r?.originalRoleCode || r?.roleCode || ''
+    const rType   = r?.originalRoleType || r?.roleType || ''
     const e       = emp || r?.employees?.[0]
-    const eName   = e?.name || 'Parveen'
+    const eName   = e?.id || e?.name || ''
 
     // Build list of costly privileges from selected service, defaulting to the selected one
+    const selectedPriv = selPriv?.name || ''
     const privs = selSvc?.privileges
-      ?.filter(p => p.risk === 'high' || p.name === selPriv?.name)
+      ?.filter(p => p.name === selectedPriv || p.risk === 'high')
       ?.slice(0, 10)
       ?.map(p => ({
         privilegeName:    p.name,
-        freeAlternative:  `${p.name.split('_MANAGE_')[0]}_VIEW${p.name.includes('_PRIV') ? '_PRIV' : ''}`,
+        privilegeCode:    p.name,
+        freeAlternative:  inferSuggestedAltPriv(p.name),
         parentServiceName: sName
       }))
-    || [{
-        privilegeName:    selPriv?.name || 'HWM_MANAGE_TIME_WORK_AREA_PRIV',
-        freeAlternative:  'HWM_VIEW_TIME_WORK_AREA_PRIV',
+    || (selectedPriv ? [{
+        privilegeName:    selectedPriv,
+        privilegeCode:    selectedPriv,
+        freeAlternative:  inferSuggestedAltPriv(selectedPriv),
         parentServiceName: sName
-      }]
+      }] : [])
+
+    const fallbackRows = (r?.hierarchyRows && r.hierarchyRows.length > 0)
+      ? r.hierarchyRows
+      : (rCode ? [{
+          PRIVILEGE_CODE: selectedPriv,
+          PRIVILEGE_NAME: selectedPriv,
+          ROLE_ID: r?.originalRoleId || r?.roleId || '',
+          ROLE_CODE: rCode,
+          ROLE_NAME: rName || rCode,
+          ROLE_TYPE: rType || 'UNKNOWN',
+          ROLE_CATEGORY: r?.roleCategory || '',
+          RELATIONSHIP_TYPE: r?.relationshipType || '',
+          ASSIGNED_ROLE_CODE: rCode,
+          ASSIGNED_ROLE_NAME: rName || rCode,
+          EFFECTIVE_ROLE_TYPE: rType || 'UNKNOWN',
+          HIERARCHY_PATH: rCode,
+          EMPLOYEE_LOGIN: eName,
+        }] : [])
 
     setHierarchyTarget({
       isOpen: true,
       serviceName: sName,
       targetRoleName: rName,
+      targetRoleCode: rCode,
+      targetRoleType: rType,
+      hierarchyRows: fallbackRows,
       targetUsername: eName,
       costlyPrivileges: privs
     })
   }
+
+  // AI Method 2 recommended alternative privilege & verification metadata keyed by privilege name
+  const [aiRecommendedAltByPriv, setAiRecommendedAltByPriv] = useState<Record<string, AltPrivMeta>>({})
+  const [searchQuery, setSearchQuery] = useState('')
 
   // Remediation Studio State
   const [remediationTarget, setRemediationTarget] = useState<{
@@ -851,22 +1015,25 @@ export default function ResultsPage() {
     employeeName: string
     employeeId: string
     costlyPrivilegeName: string
+    recommendedAlternativePrivilege?: string
+    recommendedAlternativeMeta?: Omit<AltPrivMeta, 'code'>
     serviceCost: number
     roleEmployees: Employee[]
     privilegeRoles: Role[]
   } | null>(null)
 
   function openRemediation(emp?: Employee, roleOverride?: Role) {
-    const sName = selSvc?.name || 'Oracle Fusion Time and Labor Cloud Service'
+    const sName = selSvc?.name || ''
     const r = roleOverride || selRole || (selPriv?.roles?.[0])
-    const rName = r?.name || 'OTL Administrator US'
-    const pName = selPriv?.name || 'HWM_MANAGE_TIME_WORK_AREA_PRIV'
+    const rName = r?.originalRoleName || r?.name || ''
+    const pName = selPriv?.name || ''
     const e = emp || r?.employees?.[0]
-    const eName = e?.name || 'Parveen'
-    const eId = e?.id || '100597'
+    const eName = e?.name || ''
+    const eId = e?.id || ''
     const sCost = selSvc?.unitCost || 0
     const allEmps = r?.employees || (e ? [e] : [])
     const privRoles = selPriv?.roles || (r ? [r] : [])
+    const recommendedMeta = aiRecommendedAltByPriv[pName]
 
     setRemediationTarget({
       isOpen: true,
@@ -875,6 +1042,12 @@ export default function ResultsPage() {
       employeeName: eName,
       employeeId: eId,
       costlyPrivilegeName: pName,
+      recommendedAlternativePrivilege: recommendedMeta?.code || '',
+      recommendedAlternativeMeta: recommendedMeta ? {
+        verificationStatus: recommendedMeta.verificationStatus,
+        verificationReason: recommendedMeta.verificationReason,
+        objectType: recommendedMeta.objectType,
+      } : undefined,
       serviceCost: sCost,
       roleEmployees: allEmps,
       privilegeRoles: privRoles
@@ -1243,14 +1416,33 @@ export default function ResultsPage() {
           <div className="relative mr-2 hidden sm:block">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2" size={14} style={{ color: 'var(--theme-text-muted)' }} />
             <input 
-              type="text" 
-              placeholder="Search..." 
-              className="pl-8 pr-3 py-1.5 rounded-lg text-[13px] border focus:outline-none w-48 transition-colors"
+              type="text"
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              placeholder={level === 0 ? 'Search services...' : 'Search privileges...'}
+              className="pl-8 pr-7 py-1.5 rounded-lg text-[13px] border focus:outline-none w-52 transition-colors"
               style={{ backgroundColor: 'var(--theme-bg-hover)', borderColor: 'var(--theme-border)', color: 'var(--theme-text-main)' }}
             />
+            {searchQuery && (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setSearchQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs font-bold"
+              >
+                ×
+              </button>
+            )}
           </div>
           {status === 'ready' && result && (
             <>
+              {result.processedAt && (
+                <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold"
+                  style={{ background: 'var(--theme-bg-hover)', borderColor: 'var(--theme-border)', color: 'var(--theme-text-muted)' }}
+                  title="Timestamp when the displayed analysis snapshot was generated">
+                  <span>Cached: {Number.isNaN(Date.parse(result.processedAt)) ? result.processedAt : new Date(result.processedAt).toLocaleString()}</span>
+                </div>
+              )}
               {(() => {
                 const totalExtraCost = result.services.reduce((sum, s) => sum + (s.overageCost || 0), 0)
                 if (totalExtraCost > 0) {
@@ -1341,28 +1533,50 @@ export default function ResultsPage() {
             }}>
 
             {/* Panel 0: Services (Only when no service is selected) */}
-            {level === 0 && (
-              <ServicesGrid services={result.services} onSelect={selectService} />
-            )}
+            {level === 0 && (() => {
+              const q = searchQuery.trim().toLowerCase()
+              const filteredServices = q
+                ? result.services.filter(s => s.name.toLowerCase().includes(q) || (s.sku || '').toLowerCase().includes(q))
+                : result.services
+              return <ServicesGrid services={filteredServices} onSelect={selectService} />
+            })()}
 
             {/* Panel 1: Privileges Grid for Selected Service (Full-width clean view) */}
-            {level === 1 && selSvc && (
-              <PrivilegesGrid privileges={selSvc.privileges} service={selSvc} onSelect={selectPrivilege} />
-            )}
+            {level === 1 && selSvc && (() => {
+              const q = searchQuery.trim().toLowerCase()
+              const filteredPrivs = q
+                ? selSvc.privileges.filter(p =>
+                    p.name.toLowerCase().includes(q) ||
+                    p.id.toLowerCase().includes(q) ||
+                    (p.description || '').toLowerCase().includes(q)
+                  )
+                : selSvc.privileges
+              return <PrivilegesGrid privileges={filteredPrivs} service={selSvc} onSelect={selectPrivilege} />
+            })()}
 
             {/* Level 2 & 3: Privileges Rail (Only for this selected service) */}
-            {level >= 2 && selSvc && (
-              <Rail
-                label="Privileges"
-                icon={Shield}
-                items={(selSvc.privileges).map(p => ({ id: p.id, name: p.name, risk: p.risk }))}
-                selectedId={selPriv?.id ?? ''}
-                onSelect={id => {
-                  const p = selSvc.privileges.find(p => p.id === id)
-                  if (p) selectPrivilege(p)
-                }}
-              />
-            )}
+            {level >= 2 && selSvc && (() => {
+              const q = searchQuery.trim().toLowerCase()
+              const filteredPrivs = q
+                ? selSvc.privileges.filter(p =>
+                    p.name.toLowerCase().includes(q) ||
+                    p.id.toLowerCase().includes(q) ||
+                    (p.description || '').toLowerCase().includes(q)
+                  )
+                : selSvc.privileges
+              return (
+                <Rail
+                  label="Privileges"
+                  icon={Shield}
+                  items={filteredPrivs.map(p => ({ id: p.id, name: p.name, risk: p.risk }))}
+                  selectedId={selPriv?.id ?? ''}
+                  onSelect={id => {
+                    const p = selSvc.privileges.find(p => p.id === id)
+                    if (p) selectPrivilege(p)
+                  }}
+                />
+              )
+            })()}
 
             {/* Panel 2: Roles + AI (when level === 2) or Roles Rail (when level === 3) */}
             {level >= 2 && selPriv && selSvc && (
@@ -1373,6 +1587,17 @@ export default function ResultsPage() {
                   service={selSvc}
                   onSelect={selectRole}
                   onRemediateRole={(r) => openRemediation(undefined, r)}
+                  onRecommendedAlternative={(alt) => {
+                    if (alt?.code && selPriv?.name) {
+                      setAiRecommendedAltByPriv(prev => {
+                        const existing = prev[selPriv.name]
+                        if (existing && existing.code === alt.code && existing.verificationStatus === alt.verificationStatus && existing.objectType === alt.objectType) {
+                          return prev
+                        }
+                        return { ...prev, [selPriv.name]: alt }
+                      })
+                    }
+                  }}
                 />
               ) : (
                 <Rail
@@ -1412,6 +1637,8 @@ export default function ResultsPage() {
           employeeName={remediationTarget.employeeName}
           employeeId={remediationTarget.employeeId}
           costlyPrivilegeName={remediationTarget.costlyPrivilegeName}
+          recommendedAlternativePrivilege={remediationTarget.recommendedAlternativePrivilege}
+          recommendedAlternativeMeta={remediationTarget.recommendedAlternativeMeta}
           serviceCost={remediationTarget.serviceCost}
           roleEmployees={remediationTarget.roleEmployees}
           privilegeRoles={remediationTarget.privilegeRoles}
@@ -1426,6 +1653,9 @@ export default function ResultsPage() {
           onClose={() => setHierarchyTarget(null)}
           serviceName={hierarchyTarget.serviceName}
           targetRoleName={hierarchyTarget.targetRoleName}
+          targetRoleCode={hierarchyTarget.targetRoleCode}
+          targetRoleType={hierarchyTarget.targetRoleType}
+          hierarchyRows={hierarchyTarget.hierarchyRows || []}
           targetUsername={hierarchyTarget.targetUsername}
           costlyPrivileges={hierarchyTarget.costlyPrivileges}
           onApplySimulation={(data) => handleApplySimulation({

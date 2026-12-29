@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
-import { 
-  X, 
-  Bot, 
-  CheckCircle2, 
-  Terminal, 
-  Check, 
-  Server, 
+import { apiUrl, proofAssetUrl } from '../config/api'
+import {
+  X,
+  Bot,
+  CheckCircle2,
+  Terminal,
+  Check,
+  Server,
   RefreshCw,
   Sparkles,
   Scissors,
@@ -110,7 +111,7 @@ export default function SodRemediationModal({
     ])
 
     try {
-      const resp = await fetch('http://localhost:3001/api/sod/remediate', {
+      const resp = await fetch(apiUrl('/api/sod/remediate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -135,7 +136,7 @@ export default function SodRemediationModal({
       // Poll status
       const interval = setInterval(async () => {
         try {
-          const pollResp = await fetch(`http://localhost:3001/api/sod/status/${data.jobId}`)
+          const pollResp = await fetch(apiUrl(`/api/sod/status/${data.jobId}`))
           if (pollResp.ok) {
             const jobData = await pollResp.json()
             setStatus(jobData.status)
@@ -193,7 +194,7 @@ export default function SodRemediationModal({
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
       <div className="rounded-2xl shadow-2xl border max-w-3xl w-full overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in zoom-in-95 duration-200" style={{ background: 'var(--theme-bg-card, #ffffff)', borderColor: 'var(--theme-border, var(--line, #E1E6EE))' }}>
-        
+
         {/* Top Header */}
         <div className="px-6 py-4 border-b flex items-center justify-between" style={{ background: 'var(--theme-bg-hover, var(--soft, #F0F3F8))', borderColor: 'var(--theme-border, var(--line, #E1E6EE))' }}>
           <div className="flex items-center gap-3">
@@ -205,13 +206,12 @@ export default function SodRemediationModal({
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider bg-amber-100 text-amber-900">
                   Automated SoD Remediation Studio
                 </span>
-                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1 ${
-                  isDone 
-                    ? 'bg-emerald-100 text-emerald-800' 
-                    : isRunning 
-                      ? 'bg-blue-100 text-blue-800' 
-                      : 'bg-gray-100 text-gray-700'
-                }`}>
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider flex items-center gap-1 ${isDone
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : isRunning
+                    ? 'bg-blue-100 text-blue-800'
+                    : 'bg-gray-100 text-gray-700'
+                  }`}>
                   {isDone ? <Check size={10} /> : isRunning ? <RefreshCw size={10} className="animate-spin" /> : null}
                   {status}
                 </span>
@@ -259,13 +259,12 @@ export default function SodRemediationModal({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {/* Option 1: Privilege Stripping (Recommended) */}
-                  <div 
+                  <div
                     onClick={() => setStrategy('STRIP_PRIVILEGE')}
-                    className={`p-3.5 rounded-xl border-2 cursor-pointer transition relative flex flex-col justify-between ${
-                      strategy === 'STRIP_PRIVILEGE'
-                        ? 'border-amber-600 bg-amber-50/40 shadow-sm'
-                        : 'border-gray-200 bg-white hover:border-gray-300'
-                    }`}
+                    className={`p-3.5 rounded-xl border-2 cursor-pointer transition relative flex flex-col justify-between ${strategy === 'STRIP_PRIVILEGE'
+                      ? 'border-amber-600 bg-amber-50/40 shadow-sm'
+                      : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
                   >
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
@@ -287,13 +286,12 @@ export default function SodRemediationModal({
                   </div>
 
                   {/* Option 2: Revoke Entire Role */}
-                  <div 
+                  <div
                     onClick={() => setStrategy('REVOKE_ROLE')}
-                    className={`p-3.5 rounded-xl border-2 cursor-pointer transition relative flex flex-col justify-between ${
-                      strategy === 'REVOKE_ROLE'
-                        ? 'border-amber-600 bg-amber-50/40 shadow-sm'
-                        : 'border-gray-200 bg-white hover:border-gray-300'
-                    }`}
+                    className={`p-3.5 rounded-xl border-2 cursor-pointer transition relative flex flex-col justify-between ${strategy === 'REVOKE_ROLE'
+                      ? 'border-amber-600 bg-amber-50/40 shadow-sm'
+                      : 'border-gray-200 bg-white hover:border-gray-300'
+                      }`}
                   >
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
@@ -328,18 +326,16 @@ export default function SodRemediationModal({
                   <button
                     type="button"
                     onClick={() => setHeadlessMode(true)}
-                    className={`px-2.5 py-1 rounded-md font-bold text-[11px] transition ${
-                      headlessMode ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'text-gray-500 hover:text-gray-800'
-                    }`}
+                    className={`px-2.5 py-1 rounded-md font-bold text-[11px] transition ${headlessMode ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'text-gray-500 hover:text-gray-800'
+                      }`}
                   >
                     Headless (Default)
                   </button>
                   <button
                     type="button"
                     onClick={() => setHeadlessMode(false)}
-                    className={`px-2.5 py-1 rounded-md font-bold text-[11px] transition ${
-                      !headlessMode ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'text-gray-500 hover:text-gray-800'
-                    }`}
+                    className={`px-2.5 py-1 rounded-md font-bold text-[11px] transition ${!headlessMode ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'text-gray-500 hover:text-gray-800'
+                      }`}
                   >
                     Visible Window
                   </button>
@@ -359,9 +355,9 @@ export default function SodRemediationModal({
 
             {/* Progress Bar */}
             <div className="w-full h-2 rounded-full bg-gray-100 overflow-hidden mb-4">
-              <div 
-                className="h-full transition-all duration-500 rounded-full" 
-                style={{ 
+              <div
+                className="h-full transition-all duration-500 rounded-full"
+                style={{
                   width: `${progress}%`,
                   background: isDone ? '#10b981' : 'linear-gradient(90deg, var(--acc, #1D4ED8), #f59e0b)'
                 }}
@@ -371,15 +367,14 @@ export default function SodRemediationModal({
             {/* Step Pills */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {activeSteps.map((st, i) => (
-                <div 
-                  key={i} 
-                  className={`p-2.5 rounded-xl border text-center transition-all ${
-                    st.done 
-                      ? 'border-emerald-300 bg-emerald-50 text-emerald-800' 
-                      : st.active 
-                        ? 'border-amber-400 bg-amber-50 text-amber-900 font-bold shadow-sm' 
-                        : 'border-gray-200 bg-gray-50 text-gray-400'
-                  }`}
+                <div
+                  key={i}
+                  className={`p-2.5 rounded-xl border text-center transition-all ${st.done
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                    : st.active
+                      ? 'border-amber-400 bg-amber-50 text-amber-900 font-bold shadow-sm'
+                      : 'border-gray-200 bg-gray-50 text-gray-400'
+                    }`}
                 >
                   <div className="flex items-center justify-center gap-1.5 text-xs">
                     {st.done ? (
@@ -430,7 +425,7 @@ export default function SodRemediationModal({
                   <span>Headless Browser Verification Proof (Live Oracle Cloud Screenshot)</span>
                 </div>
                 <a
-                  href={`http://localhost:3001${proofScreenshot}`}
+                  href={proofAssetUrl(proofScreenshot)}
                   target="_blank"
                   rel="noreferrer"
                   className="text-xs font-bold text-blue-700 hover:text-blue-900 flex items-center gap-1 hover:underline"
@@ -441,7 +436,7 @@ export default function SodRemediationModal({
 
               <div className="rounded-lg overflow-hidden border border-blue-200 bg-white max-h-52 overflow-y-auto shadow-sm">
                 <img
-                  src={`http://localhost:3001${proofScreenshot}`}
+                  src={proofAssetUrl(proofScreenshot)}
                   alt="Oracle Cloud Verification Screenshot"
                   className="w-full h-auto object-top"
                 />
@@ -462,8 +457,8 @@ export default function SodRemediationModal({
               </div>
               <div>
                 <h4 className="font-bold text-sm text-emerald-900">
-                  {strategy === 'STRIP_PRIVILEGE' 
-                    ? 'Segregation of Duties Restored via Role Customization' 
+                  {strategy === 'STRIP_PRIVILEGE'
+                    ? 'Segregation of Duties Restored via Role Customization'
                     : 'Conflicting Role De-provisioned'}
                 </h4>
                 <p className="text-xs text-emerald-700 mt-0.5">
@@ -504,11 +499,10 @@ export default function SodRemediationModal({
             ) : (
               <button
                 onClick={onClose}
-                className={`px-4 py-2 rounded-xl text-xs font-bold transition shadow-sm ${
-                  isDone 
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white' 
-                    : 'border border-gray-200 text-gray-700 hover:bg-gray-100'
-                }`}
+                className={`px-4 py-2 rounded-xl text-xs font-bold transition shadow-sm ${isDone
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'border border-gray-200 text-gray-700 hover:bg-gray-100'
+                  }`}
               >
                 {isDone ? 'Done & Close' : 'Close'}
               </button>
