@@ -10531,6 +10531,22 @@ async function executeOracleRoleRemediation({
             // Never treat uploaded dashboard employees as verified live Oracle membership proof.
             const effDirectUsers = liveDirectUsers !== null ? liveDirectUsers : [];
             const effParentUsers = liveInheritedUsers !== null ? liveInheritedUsers : [];
+            const directEmployeeCount = immediateParentCode ? effParentUsers.length : effDirectUsers.length;
+            const usersForRows = [...new Set([...effDirectUsers, ...effParentUsers])];
+            const filteredUsersForRows = empLogins.length > 0
+              ? usersForRows.filter(u => empLogins.some(e => e.toUpperCase() === u.toUpperCase()))
+              : usersForRows;
+
+            discoveredCandidatePaths.push({
+              type: immediateParentCode ? 'HIERARCHY_1_PARENT' : 'DIRECT',
+              grantingRoleCode: r.originalRoleCode,
+              grantingRoleName: r.originalRoleName || r.originalRoleCode,
+              grantingRoleType: liveType || r.originalRoleType || 'UNKNOWN',
+              immediateParentCode,
+              immediateParentName,
+              topCode,
+              hierarchyPath: lp.roleCodes.slice(0, 2),
+              directEmployeeCount,
               suspendedDirectUsers,
               memberDiscoveryVerified,
               directAssignedUsers: effDirectUsers,
